@@ -691,7 +691,9 @@ pub mod testing {
     use espresso_types::BlockMerkleTree;
     use hotshot_query_service::{
         data_source::storage::{
-            AvailabilityStorage, NodeStorage, UpdateAvailabilityStorage, sql::StorageConnectionType,
+            AvailabilityStorage, NodeStorage, UpdateAvailabilityStorage,
+            pruning::{PrunedHeightDataSource, StrippedHeight},
+            sql::StorageConnectionType,
         },
         merklized_state::{
             MerklizedStateDataSource, MerklizedStateHeightPersistence, UpdateStateData,
@@ -728,6 +730,7 @@ pub mod testing {
         + 'static
         + MerklizedStateDataSource<SeqTypes, BlockMerkleTree, { BlockMerkleTree::ARITY }>
         + MerklizedStateHeightPersistence
+        + PrunedHeightDataSource
         + for<'a> VersionedDataSource<
             ReadOnly<'a>: AvailabilityStorage<SeqTypes> + NodeStorage<SeqTypes>,
             Transaction<'a>: UpdateAvailabilityStorage<SeqTypes>
@@ -786,6 +789,16 @@ pub mod testing {
             db: &Self::SqlStorage,
             height: u64,
         ) -> anyhow::Result<()>;
+
+        /// Record that signatures are deleted without deleting any.
+        async fn set_stripped_height(
+            db: &Self::SqlStorage,
+            stripped: StrippedHeight,
+        ) -> anyhow::Result<()>;
+
+        /// Delete the signatures of every completed epoch, as the stripping task does when it retains
+        /// none.
+        async fn strip_signatures(db: &Self::SqlStorage, epoch_height: u64) -> anyhow::Result<()>;
 
         /// Prune consensus data to `pruned` as a pruner batch would, stamping the data pruned
         /// height and then deleting the height-keyed rows `delete_batch` deletes.

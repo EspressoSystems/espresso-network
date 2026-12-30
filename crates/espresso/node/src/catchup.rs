@@ -39,7 +39,7 @@ use hotshot_types::{
     simple_certificate::LightClientStateUpdateCertificateV2,
     traits::ValidatedState as ValidatedStateTrait, utils::verify_leaf_chain,
 };
-use http_client::{Request, error::ClientErr};
+use http_client::{Request, StatusCode, error::ClientErr};
 use itertools::Itertools;
 use jf_merkle_tree_compat::{ForgetableMerkleTreeScheme, MerkleTreeScheme, prelude::MerkleNode};
 use light_client::consensus::header::HeaderProof;
@@ -147,12 +147,12 @@ impl<ApiVer: StaticVersionType> StatePeers<ApiVer> {
 
     /// Like [`Self::fetch`], but an answer that `check` rejects is dropped and the next peer is
     /// asked, without counting that request for or against the peer that gave it.
-    async fn fetch_checked<Fut>(
+    async fn fetch_checked<Fut, T>(
         &self,
         retry: usize,
         f: impl Fn(Client<ApiVer>) -> Fut,
-        check: impl Fn(Fut::Ok) -> anyhow::Result<Fut::Ok>,
-    ) -> anyhow::Result<Fut::Ok>
+        check: impl Fn(Fut::Ok) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T>
     where
         Fut: TryFuture<Error: Display>,
     {
@@ -307,15 +307,17 @@ impl<ApiVer: StaticVersionType> StatePeers<ApiVer> {
         self.fetch_checked(
             retry,
             |client| async move {
-                let chain = client
+                let answer = client
                     .get::<Vec<Leaf2>>(&paths::catchup_leafchain(height))
                     .send()
-                    .await?;
-                leaf_chain_starting_at(height, chain)
+                    .await;
+                unless_gone(answer)?
+                    .map(|chain| leaf_chain_starting_at(height, chain))
+                    .transpose()
             },
             // A part that does not link to the chain so far may come from either side's fork, so
             // it is skipped without counting against the peer.
-            |chain| leaf_chain_from(height, parent, chain),
+            |chain| leaf_chain_from(height, parent, chain.context(DELETED)?),
         )
         .await
         .with_context(|| format!("failed to fetch leaf chain at height {height}"))
@@ -327,14 +329,31 @@ impl<ApiVer: StaticVersionType> StatePeers<ApiVer> {
         retry: usize,
         height: u64,
     ) -> anyhow::Result<Certificate2<SeqTypes>> {
-        self.fetch(retry, |client| async move {
-            client
-                .get::<Certificate2<SeqTypes>>(&paths::catchup_cert2(height))
-                .send()
-                .await
-        })
+        self.fetch_checked(
+            retry,
+            |client| async move {
+                let answer = client
+                    .get::<Certificate2<SeqTypes>>(&paths::catchup_cert2(height))
+                    .send()
+                    .await;
+                unless_gone(answer)
+            },
+            |cert2| cert2.context(DELETED),
+        )
         .await
         .with_context(|| format!("failed to fetch cert2 for height {height}"))
+    }
+}
+
+const DELETED: &str = "the peer has deleted the certificate";
+
+/// The `answer` of a peer, or `None` if it is a 410. A peer may delete old signatures, so the next
+/// peer is asked without counting the request as a failure of this one.
+fn unless_gone<T>(answer: Result<T, ClientErr>) -> Result<Option<T>, ClientErr> {
+    match answer {
+        Ok(answer) => Ok(Some(answer)),
+        Err(err) if err.status == StatusCode::GONE => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -1908,12 +1927,14 @@ pub async fn add_v1_reward_accounts_to_state(
 #[cfg(test)]
 mod test {
     use std::{
+        marker::PhantomData,
         sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
         time::Instant,
     };
 
     use espresso_types::v0::mock::MockStateCatchup;
     use hotshot_metrics::NoMetrics;
+    use hotshot_types::{data::EpochNumber, simple_vote::Vote2Data};
     use test_utils::reserve_tcp_port;
 
     use super::*;
@@ -2523,5 +2544,50 @@ mod test {
             (3, 1),
             "the accepted peer gets one request and no failure"
         );
+    }
+
+    /// A peer that answers `cert2` at every height, or a 410 when it has none.
+    async fn cert2_peer(cert2: Option<Certificate2<SeqTypes>>) -> Url {
+        let answer = move || {
+            let answer = cert2.clone().map(axum::Json).ok_or(StatusCode::GONE);
+            std::future::ready(answer)
+        };
+        let router = axum::Router::new().fallback(axum::routing::get(answer));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        url.parse().unwrap()
+    }
+
+    /// A peer that deleted a cert2 is passed over for the next one, and keeps its score: it still
+    /// serves everything else.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn a_deleted_cert2_is_fetched_from_the_next_peer() {
+        let data = Vote2Data {
+            leaf_commit: Leaf2::commit(
+                light_client::testing::leaf_chain(1..=1, NEW_PROTOCOL_VERSION).await[0].leaf(),
+            ),
+            epoch: EpochNumber::new(1),
+            block_number: 1,
+        };
+        let view = ViewNumber::new(1);
+        let cert2 = Certificate2::new(data.clone(), data.commit(), view, None, PhantomData);
+        let urls = vec![
+            cert2_peer(None).await,
+            cert2_peer(Some(cert2.clone())).await,
+        ];
+        let backoff = BackoffParams::default();
+        let peers = StatePeers::<SequencerApiVersion>::from_urls(
+            urls,
+            backoff,
+            Duration::from_secs(5),
+            &NoMetrics,
+        );
+        set_peer_score(&peers, 0, 4, 0).await;
+        set_peer_score(&peers, 1, 2, 1).await;
+
+        assert_eq!(peers.fetch_cert2(0, 1).await.unwrap(), cert2);
+        assert_eq!(peer_score(&peers, 0).await, (4, 0));
+        assert_eq!(peer_score(&peers, 1).await, (3, 1));
     }
 }

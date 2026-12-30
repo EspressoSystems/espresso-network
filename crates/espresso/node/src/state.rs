@@ -74,6 +74,9 @@ pub(crate) async fn compute_state_update(
         .await?;
 
     // Check internal consistency.
+    header
+        .validate_parent_leaf_commitment(parent_leaf)
+        .context("internal error! parent leaf does not match header")?;
     ensure!(
         state.chain_config.commit() == header.chain_config().commit(),
         "internal error! in-memory chain config {:?} does not match header {:?}",
@@ -362,6 +365,11 @@ where
 /// How long the loop waits on the local leaf stream before checking whether the data pruner has
 /// passed the height it is waiting for.
 const PRUNED_LEAF_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Most bytes of leaves to ask a peer for at once, in the size of their binary form. All of them
+/// are held in memory until they are verified. A response can be three times larger, because each
+/// leaf comes with its own QC and in JSON.
+const PRUNED_LEAF_REQUEST_BYTES: u64 = 32_000_000;
 
 /// How long the loop waits before it retries a step of its start that failed, such as a try to
 /// start from a recent epoch boundary.
@@ -871,12 +879,12 @@ async fn follow_leaves<T>(
     T: SequencerStateDataSource,
     for<'a> T::Transaction<'a>: SequencerStateUpdate,
 {
-    // Peers serve at most this many leaves per range request.
-    let limit = availability::Options::default().small_object_range_limit as u64;
     let mut next_height = parent_leaf.height() + 1;
     loop {
         while let Some(pruned) = pruned_past(&**storage, next_height).await {
-            let end = (next_height + limit).min(pruned + 1);
+            // The leaves to fetch are likely as large as their parent.
+            let run = bincode::serialized_size(&parent_leaf).map_or(1, leaves_per_request);
+            let end = (next_height + run).min(pruned + 1);
             tracing::info!(
                 next_height,
                 end,
@@ -926,6 +934,13 @@ async fn follow_leaves<T>(
             }
         }
     }
+}
+
+/// How many leaves of `leaf_size` bytes to ask a peer for at once.
+fn leaves_per_request(leaf_size: u64) -> u64 {
+    // Peers serve at most this many leaves per range request.
+    let limit = availability::Options::default().small_object_range_limit as u64;
+    (PRUNED_LEAF_REQUEST_BYTES / leaf_size.max(1)).clamp(1, limit)
 }
 
 /// The data pruned height when it is at or above `height`. The leaf and header there are out of
@@ -1101,9 +1116,57 @@ impl<T> SequencerStateUpdate for T where
 
 #[cfg(test)]
 mod test {
+    use committable::Commitment;
+    use jf_merkle_tree_compat::AppendableMerkleTreeScheme;
     use rstest::rstest;
+    use versions::SLH_DSA_VERSION;
 
-    use super::{reward_boundaries_below, reward_proof_boundary};
+    use super::*;
+
+    /// Replay accepts a 0.8 leaf on the parent leaf its header commits to, and on no other.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn replay_checks_the_parent_leaf_commitment() {
+        let instance = NodeState::mock()
+            .with_genesis_version(SLH_DSA_VERSION)
+            .with_mock_validator(100);
+        let (state, _) = ValidatedState::genesis(&instance);
+        let parent = Leaf2::genesis(&state, &instance, SLH_DSA_VERSION).await;
+        let mut blocks = state.block_merkle_tree.clone();
+        blocks.push(parent.block_header().commit()).unwrap();
+
+        let child = |parent_leaf_commitment: Commitment<Leaf2>| {
+            let mut header = serde_json::to_value(parent.block_header()).unwrap();
+            header["fields"]["height"] = 1.into();
+            header["fields"]["block_merkle_tree_root"] =
+                serde_json::to_value(blocks.commitment()).unwrap();
+            header["fields"]["parent_leaf_commitment"] =
+                serde_json::to_value(parent_leaf_commitment).unwrap();
+            let mut leaf = parent.clone();
+            *leaf.block_header_mut() = serde_json::from_value(header).unwrap();
+            leaf
+        };
+
+        let peers = &instance.state_catchup;
+        compute_state_update(&state, &instance, peers, &parent, &child(parent.commit()))
+            .await
+            .unwrap();
+
+        let other = Commitment::from_raw([1; 32]);
+        let err = compute_state_update(&state, &instance, peers, &parent, &child(other))
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("Invalid parent leaf commitment"), "{err}");
+    }
+
+    /// A leaf of 5 KB has BLS certificates, one of 1.1 MB has SLH-DSA ones.
+    #[rstest]
+    #[case::the_range_limit_bounds_small_leaves(5_000, 500)]
+    #[case::the_bytes_bound_large_leaves(1_100_000, 29)]
+    #[case::one_leaf_always_fits(100_000_000, 1)]
+    fn a_request_for_pruned_leaves_is_bounded_in_bytes(#[case] leaf_size: u64, #[case] run: u64) {
+        assert_eq!(leaves_per_request(leaf_size), run);
+    }
 
     /// A node whose state starts at the boundary `start` needs the reward trees from the boundary
     /// the L1 light client has finalized, where it stores reward proofs, up to `start`: the newest

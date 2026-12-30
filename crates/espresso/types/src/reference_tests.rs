@@ -25,7 +25,7 @@ use std::{fmt::Debug, path::Path, str::FromStr};
 
 use alloy::primitives::{Address, U160, U256};
 use alloy_rlp::Encodable;
-use committable::Committable;
+use committable::{Commitment, Committable};
 use espresso_types::{StateCertQueryDataV1, StateCertQueryDataV2};
 use espresso_utils::commitment_to_u256;
 use hotshot_contract_adapter::{
@@ -66,10 +66,10 @@ use vbs::{
     BinarySerializer,
     version::{StaticVersion, Version},
 };
-use versions::{EPOCH_REWARD_VERSION, EPOCH_VERSION, Upgrade, version};
+use versions::{EPOCH_REWARD_VERSION, EPOCH_VERSION, SLH_DSA_VERSION, Upgrade, version};
 
 use crate::{
-    ADVZNamespaceProofQueryData, FeeAccount, FeeInfo, Header, L1BlockInfo, NamespaceId,
+    ADVZNamespaceProofQueryData, FeeAccount, FeeInfo, Header, L1BlockInfo, Leaf2, NamespaceId,
     NamespaceProofQueryData, NodeState, NsProof, NsTable, Payload, SeqTypes, StakeTableHash,
     StakeTableState, Transaction, ValidatedState, ValidatorSet,
     v0_1::{self, ADVZNsProof},
@@ -305,6 +305,9 @@ async fn reference_header(version: Version) -> Header {
 
     // `leader_counts` was added to the header in V5. Earlier versions don't carry the field.
     let leader_counts = (version >= EPOCH_REWARD_VERSION).then(reference_leader_counts);
+    // `parent_leaf_commitment` was added in V8.
+    let parent_leaf_commitment =
+        (version >= SLH_DSA_VERSION).then(reference_parent_leaf_commitment);
 
     Header::create(
         reference_chain_config(),
@@ -326,6 +329,7 @@ async fn reference_header(version: Version) -> Header {
         version,
         Some(staket_table_hash),
         leader_counts,
+        parent_leaf_commitment,
     )
 }
 
@@ -337,6 +341,12 @@ fn reference_leader_counts() -> LeaderCounts {
     counts
 }
 
+/// The leaf certified by the `justify_qc` of the reference leaves in [`consensus_signatures`], so
+/// those leaves bind their parent as a real one does.
+fn reference_parent_leaf_commitment() -> Commitment<Leaf2> {
+    Commitment::from_raw([1; 32])
+}
+
 const REFERENCE_V1_HEADER_COMMITMENT: &str = "BLOCK~dh1KpdvvxSvnnPpOi2yI3DOg8h6ltr2Kv13iRzbQvtN2";
 const REFERENCE_V2_HEADER_COMMITMENT: &str = "BLOCK~V0GJjL19nCrlm9n1zZ6gaOKEekSMCT6uR5P-h7Gi6UJR";
 const REFERENCE_V3_HEADER_COMMITMENT: &str = "BLOCK~qKb0axY9NwpusJn5ZFhjJAyG8IYpJpHN2-BDIsIkhrEd";
@@ -344,7 +354,7 @@ const REFERENCE_V4_HEADER_COMMITMENT: &str = "BLOCK~hPVq9NasWW1vVYGGGr0PSRv1TV3n
 const REFERENCE_V5_HEADER_COMMITMENT: &str = "BLOCK~yYZmWrTIWJerGV7VA-EeKWL4tnsdJya1BpK4HWdvnwAA";
 const REFERENCE_V6_HEADER_COMMITMENT: &str = "BLOCK~nAVIoY9ekw8WPwzHnLwTgsPZ1qvBox-WQev4nhcrLoZP";
 const REFERENCE_V7_HEADER_COMMITMENT: &str = "BLOCK~Y05GqjVqwmnMOza3LMLFagoyQxwEDFcYQCRRnzpho5a1";
-const REFERENCE_V8_HEADER_COMMITMENT: &str = "BLOCK~t47tZILerFugnNE7EkZ0psJoi71QcjsCtmu-KwT4DgPp";
+const REFERENCE_V8_HEADER_COMMITMENT: &str = "BLOCK~GwpWInBCADI_crkcFEv8kaoTzLu-c5JjxXwjIIeBv8OL";
 
 fn reference_transaction<R>(ns_id: NamespaceId, rng: &mut R) -> Transaction
 where

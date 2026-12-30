@@ -932,6 +932,7 @@ pub trait SequencerPersistence:
                 leaf_infos,
                 cert1,
                 cert2,
+                boundary_cert2s,
             } => {
                 let first = leaf_infos.first()?;
                 let decided_view = first.leaf.view_number();
@@ -946,7 +947,7 @@ pub trait SequencerPersistence:
                 if let Err(err) = self
                     .persist_decided_leaves(
                         leaf_infos.iter().zip(certifying_qcs),
-                        cert2.as_ref(),
+                        cert2.iter().chain(boundary_cert2s).collect(),
                         consumer,
                     )
                     .await
@@ -971,9 +972,11 @@ pub trait SequencerPersistence:
     ///
     /// Once the new decided leaves have been processed, old data up to `view` will be garbage
     /// collected The consumer's handling of this event is a prerequisite for the completion of
-    /// garbage collection: if the consumer fails to process the event, no data is deleted. This
-    /// ensures that, if called repeatedly, all decided leaves ever recorded in consensus storage
-    /// will eventually be passed to the consumer.
+    /// garbage collection: if the consumer fails to process the event, only data past the retention
+    /// window is deleted. This ensures that, if called repeatedly, all decided leaves recorded in
+    /// consensus storage will eventually be passed to the consumer, unless it keeps failing for
+    /// longer than that window. What falls out of the window by then is deleted undelivered: the
+    /// leaves, their cert2s and the state certs, which this node then has to get from its peers.
     ///
     /// Note that the converse is not true: if garbage collection fails, it is not guaranteed that
     /// the consumer hasn't processed the decide event. Thus, in rare cases, some events may be
@@ -998,7 +1001,7 @@ pub trait SequencerPersistence:
         leaf_chain: impl IntoIterator<Item = (&LeafInfo<SeqTypes>, CertificatePair<SeqTypes>)> + Send,
         consumer: &(impl EventConsumer + 'static),
     ) -> anyhow::Result<()> {
-        self.persist_decided_leaves(leaf_chain, None, consumer)
+        self.persist_decided_leaves(leaf_chain, vec![], consumer)
             .await?;
         // Leaves are persisted; processing failures are non-fatal here and retried in production.
         if let Err(err) = self.process_decided_events(decided_view, consumer).await {
@@ -1012,19 +1015,23 @@ pub trait SequencerPersistence:
     /// [`process_decided_events`](Self::process_decided_events). Backends with no replayable storage
     /// (e.g. `NoStorage`) may instead forward decide events to `consumer` here.
     ///
-    /// `cert2` finalizes the newest leaf of `leaf_chain`. It is persisted atomically with the
-    /// leaves, so [`process_decided_events`](Self::process_decided_events) never sees that leaf
-    /// without it.
+    /// Each of `cert2s` finalizes the leaf of `leaf_chain` at its block number. They are persisted
+    /// atomically with the leaves, so [`process_decided_events`](Self::process_decided_events)
+    /// never sees such a leaf without its cert2.
     async fn persist_decided_leaves(
         &self,
         leaf_chain: impl IntoIterator<Item = (&LeafInfo<SeqTypes>, CertificatePair<SeqTypes>)> + Send,
-        cert2: Option<&Certificate2<SeqTypes>>,
+        cert2s: Vec<&Certificate2<SeqTypes>>,
         consumer: &(impl EventConsumer + 'static),
     ) -> anyhow::Result<()>;
 
     /// Generate decide events for `consumer` from persisted leaves, then GC processed data.
     /// Cursor-driven (e.g. `last_processed_view`): advances only on success, so it may lag
-    /// consensus without losing data.
+    /// consensus by up to the retention window without losing data. Data past the window is deleted
+    /// also when `consumer` fails, or storage would grow without a bound.
+    ///
+    /// `consumer` returning `Ok` means that it has stored the leaves and cert2s of the event: the
+    /// copies here are deleted, also the one kept to restart from once a later leaf replaces it.
     ///
     /// Returns the highest view confirmed processed (the cursor), or `None` if nothing was
     /// processed, so the caller can track real progress. Errors are propagated; the failed range
@@ -1052,7 +1059,8 @@ pub trait SequencerPersistence:
         proposal: &Proposal<SeqTypes, QuorumProposalWrapper<SeqTypes>>,
     ) -> anyhow::Result<()>;
 
-    /// Persist cert2 for the given view.
+    /// Persist the cert2 of the leaf at `view`, which need not be decided yet.
+    /// [`process_decided_events`](Self::process_decided_events) delivers it with that leaf.
     async fn append_cert2(
         &self,
         _view: ViewNumber,
@@ -1254,6 +1262,14 @@ impl<P: SequencerPersistence> NewProtocolStorage<SeqTypes> for Arc<P> {
 
     async fn load_boundary_qc2(&self) -> anyhow::Result<Option<Certificate1<SeqTypes>>> {
         (**self).load_boundary_qc2().await
+    }
+
+    async fn append_boundary_cert2(
+        &self,
+        leaf_view: ViewNumber,
+        cert2: Certificate2<SeqTypes>,
+    ) -> anyhow::Result<()> {
+        (**self).append_cert2(leaf_view, cert2).await
     }
 }
 

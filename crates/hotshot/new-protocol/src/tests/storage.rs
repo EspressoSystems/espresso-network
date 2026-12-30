@@ -9,7 +9,7 @@ use hotshot_types::{
 };
 use tokio::time::timeout;
 
-use super::common::utils::{build_cert1, mock_membership};
+use super::common::utils::{TestData, build_cert1, mock_membership};
 use crate::{
     storage::{ActionKind, Storage, StorageOutput},
     tests::common::signing::test_signer,
@@ -104,4 +104,27 @@ async fn test_gc_does_not_abort_the_boundary_certificate() {
     .await
     .expect("the write completes once storage recovers");
     assert_eq!(inner.boundary_qc_cloned().await, Some(cert));
+}
+
+/// The stored form of the first proposal of an epoch lacks the `Certificate2`
+/// of the block before, the only proof of that epoch. A node that restarts on
+/// the stored proposal finds the certificate under the view of that block.
+#[tokio::test]
+async fn test_first_proposal_of_an_epoch_is_stored_with_its_parents_cert2() {
+    let (mut storage, inner) = test_storage();
+    let test_data = TestData::new_with_epoch_height(11, 10).await;
+    let [.., boundary, first] = test_data.views.as_slice() else {
+        panic!("the views reach past the first epoch");
+    };
+
+    for view in [boundary, first] {
+        storage.append_proposal(view.proposal.clone());
+        storage.next().await.expect("completion");
+    }
+
+    assert_eq!(inner.cert2s().await.len(), 1);
+    assert_eq!(
+        inner.cert2(boundary.view_number).await,
+        Some(boundary.cert2.clone())
+    );
 }

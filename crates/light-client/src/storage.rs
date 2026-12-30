@@ -42,7 +42,7 @@ use serde_json::Value;
 use sqlx::{
     ConnectOptions, Executor, PgPool, QueryBuilder, SqlitePool,
     postgres::{PgConnectOptions, PgPoolOptions},
-    query, query_as,
+    query, query_as, query_scalar,
     sqlite::SqlitePoolOptions,
 };
 #[cfg(feature = "client")]
@@ -84,6 +84,36 @@ const WRITE_BACKOFF: BackoffParams = BackoffParams::new(
 enum DbPool {
     Sqlite(SqlitePool),
     Postgres(PgPool),
+}
+
+/// The order in which cached leaves are evicted: least recently used first, but the highest one last.
+///
+/// The highest leaf is above every other request, so while it is there, the client accepts no proof by
+/// signatures alone for a leaf below it. Caching a long range of old leaves must not evict it.
+#[cfg(feature = "client")]
+macro_rules! eviction_order {
+    () => {
+        " ORDER BY height = (SELECT max(height) FROM leaf) ASC, last_used ASC, height ASC"
+    };
+}
+
+#[cfg(feature = "client")]
+impl DbPool {
+    /// The size in bytes of every cached leaf, in eviction order. The size functions do not read the
+    /// leaf itself, which can be megabytes.
+    fn leaf_sizes_query(&self) -> &'static str {
+        match self {
+            Self::Sqlite(_) => {
+                concat!("SELECT octet_length(data) FROM leaf", eviction_order!())
+            },
+            Self::Postgres(_) => {
+                concat!(
+                    "SELECT CAST(pg_column_size(data) AS BIGINT) FROM leaf",
+                    eviction_order!()
+                )
+            },
+        }
+    }
 }
 
 /// Expands `$body` once per backend, so each copy type-checks against a concrete sqlx database.
@@ -303,6 +333,14 @@ impl<T: Storage> Storage for Arc<T> {
 }
 
 #[cfg(feature = "client")]
+const DEFAULT_MAX_LEAF_BYTES: u64 = 100_000_000;
+
+#[cfg(feature = "client")]
+fn default_max_leaf_bytes() -> u64 {
+    DEFAULT_MAX_LEAF_BYTES
+}
+
+#[cfg(feature = "client")]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "clap", derive(clap::Parser))]
 pub struct LightClientSqliteOptions {
@@ -328,6 +366,22 @@ pub struct LightClientSqliteOptions {
     )]
     pub num_leaves: u32,
 
+    /// Maximum size in bytes of the leaves cached in the local DB.
+    ///
+    /// Certificates with post-quantum signatures make a leaf about 3 MB instead of a few KB. This
+    /// limit applies together with the one on the number of leaves, and the highest leaf is always
+    /// kept.
+    #[cfg_attr(
+        feature = "clap",
+        clap(
+            long = "light-client-db-max-leaf-bytes",
+            env = "LIGHT_CLIENT_DB_MAX_LEAF_BYTES",
+            default_value_t = DEFAULT_MAX_LEAF_BYTES,
+        )
+    )]
+    #[serde(default = "default_max_leaf_bytes")]
+    pub max_leaf_bytes: u64,
+
     /// Path at which the light client database is persisted.
     ///
     /// If not present, the database is created in a temporary directory that is removed when the
@@ -347,6 +401,7 @@ impl Default for LightClientSqliteOptions {
         Self {
             num_connections: 5,
             num_leaves: 100,
+            max_leaf_bytes: DEFAULT_MAX_LEAF_BYTES,
             lc_path: None,
         }
     }
@@ -390,7 +445,13 @@ impl LightClientSqliteOptions {
             .connect_with(opt)
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
-        SqlStorage::new(DbPool::Sqlite(pool), self.num_leaves, tmp).await
+        SqlStorage::new(
+            DbPool::Sqlite(pool),
+            self.num_leaves,
+            self.max_leaf_bytes,
+            tmp,
+        )
+        .await
     }
 }
 
@@ -407,6 +468,7 @@ pub struct LightClientPostgresOptions {
     pub connect: PgConnectOptions,
     pub num_connections: u32,
     pub num_leaves: u32,
+    pub max_leaf_bytes: u64,
 }
 
 #[cfg(feature = "client")]
@@ -427,7 +489,13 @@ impl LightClientPostgresOptions {
             .execute(&pool)
             .await?;
         sqlx::migrate!("./migrations-postgres").run(&pool).await?;
-        SqlStorage::new(DbPool::Postgres(pool), self.num_leaves, None).await
+        SqlStorage::new(
+            DbPool::Postgres(pool),
+            self.num_leaves,
+            self.max_leaf_bytes,
+            None,
+        )
+        .await
     }
 
     /// Drop the `light_client` schema and everything cached in it.
@@ -477,6 +545,7 @@ impl LightClientDbOptions {
 pub struct SqlStorage {
     pool: DbPool,
     num_leaves: u32,
+    max_leaf_bytes: u64,
     /// Shared across all clones; all map operations are sync and never held across `.await`.
     recency: Arc<Recency>,
     _tmp: Option<Arc<TempDir>>,
@@ -484,7 +553,12 @@ pub struct SqlStorage {
 
 #[cfg(feature = "client")]
 impl SqlStorage {
-    async fn new(pool: DbPool, num_leaves: u32, tmp: Option<Arc<TempDir>>) -> Result<Self> {
+    async fn new(
+        pool: DbPool,
+        num_leaves: u32,
+        max_leaf_bytes: u64,
+        tmp: Option<Arc<TempDir>>,
+    ) -> Result<Self> {
         // Seed the tick counter so new ticks always exceed any value persisted in the DB.
         let max_used = with_pool!(&pool, |p| {
             let (max_used,): (i64,) = query_as("SELECT COALESCE(MAX(last_used), 0) FROM leaf")
@@ -500,9 +574,28 @@ impl SqlStorage {
         Ok(Self {
             pool,
             num_leaves,
+            max_leaf_bytes,
             recency,
             _tmp: tmp,
         })
+    }
+
+    /// How many leaves to evict, starting with the first, so that the rest fit both limits.
+    ///
+    /// `sizes` are the leaves' sizes in bytes, in eviction order. The last one is the highest leaf,
+    /// and only a limit of 0 leaves evicts it.
+    fn leaves_to_evict(&self, sizes: &[i64]) -> usize {
+        let over_count = sizes.len().saturating_sub(self.num_leaves as usize);
+        let mut kept = 0;
+        let within_bytes = sizes
+            .iter()
+            .rev()
+            .take_while(|size| {
+                kept += size.unsigned_abs();
+                kept <= self.max_leaf_bytes
+            })
+            .count();
+        over_count.max(sizes.len().saturating_sub(within_bytes.max(1)))
     }
 }
 
@@ -632,19 +725,20 @@ impl Storage for SqlStorage {
                                 .context("flushing recency touch")?;
                         }
 
-                        // GC: evict least-recently-used leaves until count <= num_leaves.
-                        let (num_leaves,): (i64,) = query_as("SELECT count(*) FROM leaf")
-                            .fetch_one(tx.as_mut())
+                        // GC: evict leaves in eviction order until the rest fit the limits.
+                        let sizes = query_scalar::<_, i64>(self.pool.leaf_sizes_query())
+                            .fetch_all(tx.as_mut())
                             .await
-                            .context("counting leaves")?;
-                        let to_delete = num_leaves.saturating_sub(i64::from(self.num_leaves));
+                            .context("measuring leaves")?;
+                        let to_delete = self.leaves_to_evict(&sizes);
                         if to_delete > 0 {
                             tracing::debug!("garbage collecting {to_delete} leaves");
-                            let res = query(
-                                "DELETE FROM leaf WHERE height IN (SELECT height FROM leaf ORDER \
-                                 BY last_used ASC, height ASC LIMIT $1)",
-                            )
-                            .bind(to_delete)
+                            let res = query(concat!(
+                                "DELETE FROM leaf WHERE height IN (SELECT height FROM leaf",
+                                eviction_order!(),
+                                " LIMIT $1)"
+                            ))
+                            .bind(to_delete as i64)
                             .execute(tx.as_mut())
                             .await
                             .context("deleting old leaves")?;
@@ -1008,10 +1102,16 @@ mod test {
 
     impl TestDb {
         async fn connect(&self, num_leaves: u32) -> SqlStorage {
+            self.connect_with_limits(num_leaves, DEFAULT_MAX_LEAF_BYTES)
+                .await
+        }
+
+        async fn connect_with_limits(&self, num_leaves: u32, max_leaf_bytes: u64) -> SqlStorage {
             match self {
                 Self::Sqlite(dir) => LightClientSqliteOptions {
                     lc_path: Some(dir.path().join("lc.db")),
                     num_leaves,
+                    max_leaf_bytes,
                     ..Default::default()
                 }
                 .connect()
@@ -1025,6 +1125,7 @@ mod test {
                         .password("password"),
                     num_connections: 5,
                     num_leaves,
+                    max_leaf_bytes,
                 }
                 .connect()
                 .await
@@ -1318,21 +1419,57 @@ mod test {
     }
 
     #[test_log::test(rstest_reuse::apply(backends))]
-    async fn test_gc_last_inserted(#[case] backend: Backend) {
-        let (db, _guard) = backend.open(1).await;
+    async fn test_gc_keeps_the_highest_leaf(#[case] backend: Backend) {
+        let (db, _guard) = backend.open(2).await;
 
-        let leaves = leaf_chain(0..=1, EPOCH_VERSION).await;
-        db.insert_leaf(leaves[1].clone()).await.unwrap();
+        let leaves = leaf_chain(0..=4, EPOCH_VERSION).await;
+        db.insert_leaf(leaves[3].clone()).await.unwrap();
+        for leaf in &leaves[..3] {
+            db.insert_leaf(leaf.clone()).await.unwrap();
+        }
+        assert_eq!(cached_heights(&db).await, [2, 3]);
+
+        // Once it is not the highest any more, it is a leaf like the others.
+        db.insert_leaf(leaves[4].clone()).await.unwrap();
         db.insert_leaf(leaves[0].clone()).await.unwrap();
+        assert_eq!(cached_heights(&db).await, [0, 4]);
+    }
 
-        assert_eq!(
-            db.leaf_upper_bound(LeafId::Number(0))
+    async fn cached_heights(db: &SqlStorage) -> Vec<i64> {
+        with_pool!(&db.pool, |pool| {
+            query_scalar("SELECT height FROM leaf ORDER BY height")
+                .fetch_all(pool)
                 .await
                 .unwrap()
-                .unwrap(),
-            leaves[0]
-        );
-        assert_eq!(db.leaf_upper_bound(LeafId::Number(1)).await.unwrap(), None);
+        })
+    }
+
+    /// A leaf with post-quantum certificates takes megabytes, so the count alone does not bound the
+    /// cache.
+    #[test_log::test(rstest_reuse::apply(backends))]
+    async fn test_gc_evicts_leaves_beyond_the_byte_limit(#[case] backend: Backend) {
+        let tmp = backend.temp_db().await;
+        let leaves = leaf_chain(0..4, EPOCH_VERSION).await;
+        let db = tmp.connect(100).await;
+        for leaf in &leaves[..3] {
+            db.insert_leaf(leaf.clone()).await.unwrap();
+        }
+        let sizes: Vec<i64> = with_pool!(&db.pool, |pool| {
+            query_scalar(db.pool.leaf_sizes_query())
+                .fetch_all(pool)
+                .await
+                .unwrap()
+        });
+        assert_eq!(sizes.len(), 3);
+
+        // Room for two and a half leaves, then for less than one.
+        for (max_leaf_bytes, inserted, left) in
+            [(sizes[0] as u64 * 5 / 2, 3, vec![2, 3]), (1, 0, vec![3])]
+        {
+            let db = tmp.connect_with_limits(100, max_leaf_bytes).await;
+            db.insert_leaf(leaves[inserted].clone()).await.unwrap();
+            assert_eq!(cached_heights(&db).await, left);
+        }
     }
 
     // LRU GC: leaf touched by a read is kept; untouched leaf is evicted.

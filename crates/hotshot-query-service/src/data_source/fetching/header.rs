@@ -22,8 +22,9 @@ use futures::{FutureExt, future::BoxFuture};
 use hotshot_types::traits::{block_contents::BlockHeader, node_implementation::NodeType};
 
 use super::{
-    AvailabilityProvider, Fetcher, block::fetch_block_with_header, cert2::fetch_cert2_with_header,
-    leaf::fetch_leaf_with_callbacks, vid::fetch_vid_common_with_header,
+    AvailabilityProvider, Fetcher, block::fetch_block_with_header,
+    cert2::fetch_cert2s_with_headers, leaf::fetch_leaf_with_callbacks,
+    vid::fetch_vid_common_with_header,
 };
 use crate::{
     Header, Payload, QueryError, QueryResult,
@@ -208,7 +209,7 @@ where
                 fetch_vid_common_with_header(fetcher, header);
             },
             Self::Cert2 { fetcher } => {
-                fetch_cert2_with_header(&fetcher, &header);
+                fetch_cert2s_with_headers(fetcher, [&header]);
             },
         }
     }
@@ -225,9 +226,7 @@ where
                 fetch_vid_common_range(fetcher, start, end);
             },
             Self::Cert2 { fetcher } => {
-                for leaf in leaves.iter() {
-                    fetch_cert2_with_header(&fetcher, leaf.leaf().block_header());
-                }
+                fetch_cert2s_with_headers(fetcher, leaves.iter().map(LeafQueryData::header));
             },
         }
     }

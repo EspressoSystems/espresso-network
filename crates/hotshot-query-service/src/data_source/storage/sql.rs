@@ -66,6 +66,8 @@ mod migrate;
 pub mod migration;
 #[path = "sql/queries.rs"]
 pub(in crate::data_source::storage::sql) mod queries;
+#[path = "sql/strip.rs"]
+mod strip;
 #[path = "sql/transaction.rs"]
 mod transaction;
 
@@ -75,9 +77,10 @@ pub use db::*;
 pub use include_dir::include_dir;
 pub use queries::QueryBuilder;
 pub use refinery::Migration;
+pub use strip::{StripCfg, UnprovenEpoch, UnprovenReason};
 pub use transaction::*;
 
-use self::{migrate::Migrator, transaction::PoolMetrics};
+use self::{migrate::Migrator, strip::StripMetrics, transaction::PoolMetrics};
 pub use super::super::retry::SerializableRetryConfig;
 use super::{super::retry::is_serialization_conflict_err, Db};
 use crate::data_source::storage::{AvailabilityStorage, NodeStorage, sql::StorageConnectionType};
@@ -374,6 +377,7 @@ pub struct SqlStorage {
     metrics: PrometheusMetrics,
     pool_metrics: PoolMetrics,
     pruned_heights: PrunedHeightMetrics,
+    strip_metrics: StripMetrics,
     pruner_cfg: Option<PrunerCfg>,
     serializable_retry_config: SerializableRetryConfig,
     // Set by the first `init_pruned_height` above genesis. Clones share it.
@@ -520,6 +524,7 @@ impl SqlStorage {
         let metrics = PrometheusMetrics::default();
         let pool_metrics = PoolMetrics::new(&*metrics.subgroup("sql".into()));
         let pruned_heights = PrunedHeightMetrics::new(&*metrics.subgroup("pruner".into()));
+        let strip_metrics = StripMetrics::new(&*metrics.subgroup("signature_stripping".into()));
 
         let pool = match connection_type {
             StorageConnectionType::Query if Db::KIND == DbKind::Postgres => {
@@ -541,6 +546,7 @@ impl SqlStorage {
                     metrics,
                     pool_metrics,
                     pruned_heights,
+                    strip_metrics,
                     pool,
                     pruner_cfg,
                     serializable_retry_config,
@@ -630,6 +636,7 @@ impl SqlStorage {
             pool,
             pool_metrics,
             pruned_heights,
+            strip_metrics,
             metrics,
             pruner_cfg,
             serializable_retry_config,
@@ -745,10 +752,7 @@ impl SqlStorage {
     /// Delete the totals from height `top` down, `heights` heights per transaction, each followed
     /// by an incremental vacuum and a pause.
     async fn delete_aggregates_from(&self, top: u64, heights: u64) -> anyhow::Result<()> {
-        let vacuum_pages = self.pruner_cfg.as_ref().map_or_else(
-            || PrunerCfg::default().incremental_vacuum_pages(),
-            |cfg| cfg.incremental_vacuum_pages(),
-        );
+        let vacuum_pages = self.vacuum_pages();
         let mut top = Some(top);
         let mut rows = 0;
         let mut batches = 0u64;
@@ -941,7 +945,8 @@ impl SqlStorage {
     ///
     /// `from` is the category's cursor. `to` comes from probing storage for the first height at or
     /// above the cursor that has any rows, so that a span of heights with nothing to delete is
-    /// consumed in one batch.
+    /// consumed in one batch. Certificates and payloads can make a data batch large, so it is also
+    /// bounded in bytes.
     async fn next_batch_window(
         &self,
         pruner: &Pruner<'_>,
@@ -960,7 +965,12 @@ impl SqlStorage {
                     .await?
             },
         };
-        let to = PruneState::batch_end(bound, pruner.cfg.batch_size(), first_present);
+        let mut to = PruneState::batch_end(bound, pruner.cfg.batch_size(), first_present);
+        if let (PruneCategory::Data, Some(first)) = (category, first_present) {
+            to = tx
+                .last_height_within(first, to, pruner.cfg.batch_bytes())
+                .await?;
+        }
         Ok((from, to))
     }
 
@@ -1135,6 +1145,14 @@ impl SqlStorage {
         let size: i64 = row.get(0);
 
         Ok(size as u64)
+    }
+
+    /// The pages to give back after each batch of a deletion that runs apart from the pruner.
+    fn vacuum_pages(&self) -> u64 {
+        self.pruner_cfg.as_ref().map_or_else(
+            || PrunerCfg::default().incremental_vacuum_pages(),
+            |cfg| cfg.incremental_vacuum_pages(),
+        )
     }
 
     /// No-op on Postgres: no incremental vacuum, and a full one is too expensive to schedule.
@@ -1430,15 +1448,18 @@ mod test {
         node_types::TEST_VERSIONS,
         state_types::{TestInstanceState, TestValidatedState},
     };
-    use hotshot_types::simple_certificate::Certificate2;
+    use hotshot_types::{
+        simple_certificate::Certificate2, slh_dsa::SignaturesDigest,
+        traits::signature_key::SchemeId,
+    };
     use jf_merkle_tree_compat::{
         MerkleTreeScheme, ToTraversalPath, UniversalMerkleTreeScheme, prelude::UniversalMerkleTree,
     };
     use tokio::time::sleep;
 
-    use super::{testing::TmpDb, *};
+    use super::{queries::signatures::CertificateSource, testing::TmpDb, *};
     use crate::{
-        availability::{BlockQueryData, LeafQueryData},
+        availability::{BlockQueryData, LeafId, LeafQueryData},
         data_source::storage::{
             MerklizedStateStorage, UpdateAvailabilityStorage, pruning::PrunedHeightStorage,
         },
@@ -2089,6 +2110,38 @@ mod test {
 
         assert_eq!(count_rows(&storage, "leaf2").await, 0);
         assert_eq!(count_rows(&storage, "cert2").await, 0);
+    }
+
+    /// A pruner run deletes the signatures of the leaves and cert2s it prunes, and keeps the ones
+    /// above.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_certificate_signatures_pruning() {
+        let db = TmpDb::init().await;
+        let mut storage = SqlStorage::connect(db.config(), StorageConnectionType::Query)
+            .await
+            .unwrap();
+        storage.set_pruning_config(Default::default());
+        let mut chain = MockChain::signed(NUM_NODES, EPOCH_HEIGHT, SchemeId::SlhDsa).await;
+        chain.push_empty(4).await;
+        let mut tx = storage.write().await.unwrap();
+        tx.insert_leaf_range(chain.blocks().iter().map(|block| &block.leaf))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        insert_cert2s(&storage, &chain, 1..=4).await;
+        // Two rows for each leaf from height 2 on, and one for each cert2.
+        assert_eq!(count_rows(&storage, "certificate_signatures").await, 10);
+
+        let cfg = PrunerCfg::default();
+        let mut pruner = Some(data_pruner(&cfg, 4));
+        assert_eq!(storage.prune(&mut pruner).await.unwrap(), Some(3));
+        assert_eq!(count_rows(&storage, "certificate_signatures").await, 3);
+
+        let mut tx = storage.read().await.unwrap();
+        let leaf = tx.get_leaf(LeafId::<MockTypes>::Number(4)).await.unwrap();
+        assert_eq!(leaf.leaf(), chain.blocks()[4].leaf.leaf());
+        let cert2 = tx.load_cert2(4).await.unwrap();
+        assert_eq!(cert2, Some(cert2_at(&chain, 4)));
     }
 
     /// A batch deletes the backlog of cert2s that older versions left below the pruned height,
@@ -2906,6 +2959,57 @@ mod test {
         let mut tx = storage.read().await.unwrap();
         assert_eq!(tx.load_pruned_height().await.unwrap(), Some(5009));
         assert_eq!(pruned_height_gauge(&storage, "data_height"), 5009);
+    }
+
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_pruning_batch_is_bounded_in_bytes() {
+        let db = TmpDb::init().await;
+        let mut storage = SqlStorage::connect(db.config(), StorageConnectionType::Query)
+            .await
+            .unwrap();
+        let mut leaf = LeafQueryData::<MockTypes>::genesis(
+            &TestValidatedState::default(),
+            &TestInstanceState::default(),
+            TEST_VERSIONS.test,
+        )
+        .await;
+        let mut tx = storage.write().await.unwrap();
+        for height in 0..10 {
+            leaf.leaf.block_header_mut().block_number = height;
+            tx.insert_leaf(&leaf).await.unwrap();
+        }
+        // Block 3 alone is over the limit, with signatures that do not compress.
+        let signatures = (1..20_000u64)
+            .flat_map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes())
+            .collect::<Vec<_>>();
+        let digest = SignaturesDigest([3; 32]);
+        tx.insert_signatures(3, CertificateSource::Leaf, [(digest, signatures)].into())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let cfg = PrunerCfg::new().with_batch_bytes(100_000);
+        storage.set_pruning_config(cfg.clone());
+        let mut pruner = Some(Pruner {
+            data: PruneState {
+                min_height: 0,
+                target_height: 10,
+                minimum_retention_height: 10,
+            },
+            state: PruneState {
+                min_height: 0,
+                target_height: 0,
+                minimum_retention_height: 0,
+            },
+            cfg: &cfg,
+            extra_pruning: false,
+        });
+        let mut batch_ends = vec![];
+        while let Some(height) = storage.prune(&mut pruner).await.unwrap() {
+            batch_ends.push(height);
+        }
+        assert_eq!(batch_ends, [2, 3, 9]);
+        assert_eq!(storage.get_minimum_height().await.unwrap(), None);
     }
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]

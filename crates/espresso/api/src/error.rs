@@ -17,6 +17,9 @@ pub enum AvailabilityError {
     /// Pruned by this node (410).
     #[error("{0}")]
     Pruned(String),
+    /// A certificate whose signatures this node deleted (410). Another node may still have it.
+    #[error("{0}")]
+    Stripped(String),
 }
 
 /// Why a node refused a transaction. Downcast by [`classify`] to pick the status code.
@@ -37,7 +40,7 @@ pub enum ApiError {
     BadRequest(anyhow::Error),
     /// Requested resource does not exist (maps to 404 Not Found)
     NotFound(anyhow::Error),
-    /// Pruned by this node (maps to 410 Gone / NOT_FOUND)
+    /// Pruned or stripped by this node (maps to 410 Gone / NOT_FOUND)
     Gone(anyhow::Error),
     /// Handler failed for any reason (maps to 500 Internal Server Error / INTERNAL)
     Internal(anyhow::Error),
@@ -86,7 +89,7 @@ pub fn classify(err: anyhow::Error) -> ApiError {
     }
     match err.downcast_ref::<AvailabilityError>() {
         Some(AvailabilityError::NotFound(_)) => ApiError::NotFound(err),
-        Some(AvailabilityError::Pruned(_)) => ApiError::Gone(err),
+        Some(AvailabilityError::Pruned(_) | AvailabilityError::Stripped(_)) => ApiError::Gone(err),
         Some(AvailabilityError::RangeExceeded(_) | AvailabilityError::BadRequest(_)) => {
             ApiError::BadRequest(err)
         },
@@ -147,10 +150,13 @@ mod tests {
     }
 
     #[test]
-    fn availability_pruned_maps_to_gone() {
-        let err = classify(anyhow::Error::new(AvailabilityError::Pruned(
-            "state at height 7".to_string(),
-        )));
-        assert!(matches!(err, ApiError::Gone(_)), "{err}");
+    fn availability_pruned_and_stripped_map_to_gone() {
+        for err in [
+            AvailabilityError::Pruned("state at height 7".to_string()),
+            AvailabilityError::Stripped("cert2 at height 7".to_string()),
+        ] {
+            let err = classify(anyhow::Error::new(err));
+            assert!(matches!(err, ApiError::Gone(_)), "{err}");
+        }
     }
 }

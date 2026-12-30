@@ -31,7 +31,7 @@ use derive_more::{Deref, DerefMut};
 use futures::future::Future;
 use hotshot_metrics::{Counter, Gauge, Histogram, Metrics};
 use hotshot_types::{
-    data::VidShare,
+    data::{VidShare, digest_form::HasDigestForm, strip::StripSignatures},
     traits::{EncodeBytes, block_contents::BlockHeader, node_implementation::NodeType},
 };
 use itertools::Itertools;
@@ -42,7 +42,7 @@ use tracing::instrument;
 
 use super::{
     Backend as _, Database, Db, DbKind, StateQueries as _,
-    queries::{self, state::collect_nodes_from_proofs},
+    queries::{self, signatures::CertificateSource, state::collect_nodes_from_proofs},
 };
 use crate::{
     Header, Payload, QueryError, QueryResult,
@@ -51,7 +51,10 @@ use crate::{
         VidCommonQueryData,
     },
     data_source::{
-        storage::{UpdateAvailabilityStorage, pruning::PrunedHeightStorage},
+        storage::{
+            UpdateAvailabilityStorage,
+            pruning::{PrunedHeightStorage, StrippedHeight},
+        },
         update,
     },
     merklized_state::{MerklizedState, UpdateStateData},
@@ -536,6 +539,7 @@ impl Transaction<Prune> {
         tracing::debug!(rows_affected = res.rows_affected(), "pruned leaf2");
 
         self.delete_cert2s(height, cert2_limit).await?;
+        self.delete_signatures(height).await?;
 
         let res = query("DELETE FROM header WHERE height <= $1")
             .bind(height as i64)
@@ -707,6 +711,8 @@ impl<Mode> Transaction<Mode> {
     pub const PRUNED_HEIGHT_ID: i32 = 1;
     pub const STATE_PRUNED_HEIGHT_ID: i32 = 2;
     pub(super) const STATE_START_HEIGHT_ID: i32 = 3;
+    /// The key of the only row of `stripped_height`.
+    const STRIPPED_HEIGHT_ID: i32 = 1;
 }
 
 /// Query service specific mutations.
@@ -743,6 +749,40 @@ impl crate::testing::consensus::SavePrunedHeight for Transaction<Write> {
         Transaction::<Write>::save_pruned_height(self, height).await?;
         Ok(())
     }
+
+    async fn save_stripped_height(&mut self, stripped: StrippedHeight) -> anyhow::Result<()> {
+        Transaction::<Write>::save_stripped_height(self, stripped).await?;
+        Ok(())
+    }
+}
+
+impl<Mode> Transaction<Mode> {
+    /// Record how far signatures are deleted, and return the height now stored.
+    ///
+    /// A lower height than the stored one leaves it as is, as the signatures up to the stored one
+    /// are gone. The first height and the epoch height stay the ones that were stored first.
+    pub(super) async fn save_stripped_height(
+        &mut self,
+        stripped: StrippedHeight,
+    ) -> anyhow::Result<u64> {
+        let stmt = format!(
+            "INSERT INTO stripped_height (id, first_height, last_height, epoch_height)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (id) DO UPDATE SET last_height = {MAX_FN}(stripped_height.last_height, \
+             excluded.last_height)
+             RETURNING last_height",
+            MAX_FN = Db::MAX_FN,
+        );
+        let (stored,) = query_as::<(i64,)>(&stmt)
+            .bind(Self::STRIPPED_HEIGHT_ID)
+            .bind(stripped.first_height as i64)
+            .bind(stripped.height as i64)
+            .bind(stripped.epoch_height as i64)
+            .fetch_one(self.as_mut())
+            .await
+            .context("updating stripped height")?;
+        Ok(stored as u64)
+    }
 }
 
 impl<Types> UpdateAvailabilityStorage<Types> for Transaction<Write>
@@ -756,6 +796,14 @@ where
         height: u64,
         cert2: Certificate2<Types>,
     ) -> anyhow::Result<()> {
+        let (cert2, signatures) = cert2.strip_signatures();
+        // A fetch can end after its height was stripped.
+        if cert2.has_digest_form()
+            && let Some(stripped) = self.load_stripped_height().await?
+            && stripped.is_cert2_stripped(height)
+        {
+            return Ok(());
+        }
         let cert2_json = serde_json::to_value(&cert2)?;
         self.upsert(
             "cert2",
@@ -765,7 +813,8 @@ where
         )
         .await
         .context("inserting cert2")?;
-        Ok(())
+        self.insert_signatures(height, CertificateSource::Cert2, signatures)
+            .await
     }
 
     async fn insert_leaf_range<'a>(
@@ -780,7 +829,7 @@ where
 
         // While we don't necessarily have the full block for these leaves yet, we can initialize
         // the header and leaf tables with block metadata taken from the leaves.
-        let (header_rows, leaf_rows): (Vec<_>, Vec<_>) = leaves
+        let (header_rows, leaf_rows, signatures): (Vec<_>, Vec<_>, Vec<_>) = leaves
             .map(|leaf| {
                 let header_json = serde_json::to_value(leaf.leaf().block_header())
                     .context("failed to serialize header")?;
@@ -793,9 +842,14 @@ where
                     leaf.leaf().block_header().timestamp() as i64,
                 );
 
+                let (stripped_leaf, signatures) = leaf.leaf().clone().strip_signatures();
                 let leaf_json =
-                    serde_json::to_value(leaf.leaf()).context("failed to serialize leaf")?;
-                let qc_json = serde_json::to_value(leaf.qc()).context("failed to serialize QC")?;
+                    serde_json::to_value(&stripped_leaf).context("failed to serialize leaf")?;
+                // The signatures of the QC are not stored. The `justify_qc` of the next leaf
+                // certifies this one too, and is stored with its signatures.
+                let (stripped_qc, _) = leaf.qc().clone().strip_signatures();
+                let qc_json =
+                    serde_json::to_value(&stripped_qc).context("failed to serialize QC")?;
                 let leaf_row = (
                     leaf.height() as i64,
                     leaf.hash().to_string(),
@@ -804,9 +858,9 @@ where
                     qc_json,
                 );
 
-                anyhow::Ok((header_row, leaf_row))
+                anyhow::Ok((header_row, leaf_row, (leaf.height(), signatures)))
             })
-            .process_results(|iter| iter.unzip())?;
+            .process_results(|iter| iter.multiunzip())?;
 
         self.upsert(
             "header",
@@ -834,6 +888,13 @@ where
         .await
         .context("inserting leaves")?;
 
+        let stripped = self.load_stripped_height().await?;
+        for (height, signatures) in signatures {
+            if !stripped.is_some_and(|stripped| stripped.is_leaf_stripped(height)) {
+                self.insert_signatures(height, CertificateSource::Leaf, signatures)
+                    .await?;
+            }
+        }
         Ok(())
     }
 
@@ -1085,6 +1146,47 @@ impl<Mode: TransactionMode> Transaction<Mode> {
         Ok(height.map(|height| height as u64))
     }
 
+    /// The highest height up to `to` for which the certificates and payloads of the blocks from
+    /// `from` on take at most `max_bytes`. The first block counts as fitting whatever its size.
+    pub(super) async fn last_height_within(
+        &mut self,
+        from: u64,
+        to: u64,
+        max_bytes: u64,
+    ) -> anyhow::Result<u64> {
+        // Neither function reads the value itself.
+        let size = match Db::KIND {
+            DbKind::Sqlite => "octet_length",
+            DbKind::Postgres => "pg_column_size",
+        };
+        let sql = format!(
+            "SELECT l.height, CAST({size}(l.leaf) + {size}(l.qc) + COALESCE({size}(c.data), 0)
+                    + COALESCE(p.size, 0)
+                    + COALESCE((SELECT SUM({size}(s.signatures)) FROM certificate_signatures AS s
+                                WHERE s.height = l.height), 0) AS BIGINT)
+             FROM leaf2 AS l
+             JOIN header AS h ON h.height = l.height
+             LEFT JOIN payload AS p ON p.hash = h.payload_hash AND p.ns_table = h.ns_table
+             LEFT JOIN cert2 AS c ON c.height = l.height
+             WHERE l.height >= $1 AND l.height <= $2
+             ORDER BY l.height"
+        );
+        let blocks = query_as::<(i64, i64)>(&sql)
+            .bind(from as i64)
+            .bind(to as i64)
+            .fetch_all(self.as_mut())
+            .await
+            .context("measuring the next pruning batch")?;
+
+        let mut bytes = 0;
+        let fitting = blocks.iter().take_while(|(_, size)| {
+            bytes += size.unsigned_abs();
+            bytes <= max_bytes
+        });
+        let first_left_out = blocks.get(fitting.count().max(1));
+        Ok(first_left_out.map_or(to, |(height, _)| *height as u64 - 1))
+    }
+
     /// The lowest `created` height at or above `from` across `state_tables`, if any.
     ///
     /// This runs once per state table per batch and relies on an index led by `created`, as does
@@ -1138,6 +1240,23 @@ impl<Mode: TransactionMode> PrunedHeightStorage for Transaction<Mode> {
             return Ok(None);
         };
         Ok(Some(height as u64))
+    }
+
+    async fn load_stripped_height(&mut self) -> anyhow::Result<Option<StrippedHeight>> {
+        let stripped = query_as::<(i64, i64, i64)>(
+            "SELECT first_height, last_height, epoch_height FROM stripped_height WHERE id = $1",
+        )
+        .bind(Self::STRIPPED_HEIGHT_ID)
+        .fetch_optional(self.as_mut())
+        .await
+        .context("loading stripped height")?;
+        Ok(
+            stripped.map(|(first_height, height, epoch_height)| StrippedHeight {
+                first_height: first_height as u64,
+                height: height as u64,
+                epoch_height: epoch_height as u64,
+            }),
+        )
     }
 }
 

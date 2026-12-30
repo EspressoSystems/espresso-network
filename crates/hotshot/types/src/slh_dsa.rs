@@ -21,7 +21,10 @@ use tagged_base64::TaggedBase64;
 use zeroize::{Zeroize, Zeroizing};
 
 pub use self::{
-    certificate::{Certificate, CertificateError, CertificateParams},
+    certificate::{
+        Certificate, CertificateDigest, CertificateError, CertificateParams, SignaturesDigest,
+        StrippedSignatures,
+    },
     params::{
         ParameterSet, Sha2_128f, Sha2_128s, Sha2_192f, Sha2_192s, Sha2_256f, Sha2_256s, Shake128f,
         Shake128s, Shake192f, Shake192s, Shake256f, Shake256s,
@@ -70,6 +73,9 @@ pub type SlhDsaSignature = Signature<ConsensusParameterSet>;
 
 /// Certificate of SLH-DSA signatures of one consensus message.
 pub type SlhDsaQc = Certificate<ConsensusParameterSet>;
+
+/// Digest form of an [`SlhDsaQc`], without its signatures.
+pub type SlhDsaQcDigest = CertificateDigest<ConsensusParameterSet>;
 
 /// An SLH-DSA public key: `PK.seed` and `PK.root`.
 ///

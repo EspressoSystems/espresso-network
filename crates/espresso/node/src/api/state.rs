@@ -42,7 +42,13 @@ use hotshot_query_service::{
         QueryablePayload as _, TransactionQueryData, TransactionWithProofQueryData,
         VidCommonQueryData,
     },
-    data_source::{VersionedDataSource as _, storage::AvailabilityStorage as _},
+    data_source::{
+        VersionedDataSource as _,
+        storage::{
+            AvailabilityStorage as _,
+            pruning::{PrunedHeightDataSource, StrippedHeight},
+        },
+    },
     explorer::{
         BlockIdentifier, BlockRange, Error as ExplorerError, ExplorerDataSource as _,
         GetBlockSummariesRequest, GetSearchResultsError, GetTransactionSummariesRequest,
@@ -99,6 +105,8 @@ pub struct NodeApiStateImpl<D> {
     env_vars: std::sync::Arc<Vec<String>>,
     public_node_config: Option<std::sync::Arc<crate::options::PublicNodeConfig>>,
     ranges_concurrency: NonZeroUsize,
+    /// Most leaves in one range response or one leaf proof, and so the memory to build either.
+    small_object_range_limit: usize,
 }
 
 impl<D> NodeApiStateImpl<D> {
@@ -108,11 +116,17 @@ impl<D> NodeApiStateImpl<D> {
             env_vars: std::sync::Arc::new(Vec::new()),
             public_node_config: None,
             ranges_concurrency: NonZeroUsize::new(4).unwrap(),
+            small_object_range_limit: default_small_object_range_limit(),
         }
     }
 
     pub fn with_ranges_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
         self.ranges_concurrency = concurrency;
+        self
+    }
+
+    pub fn with_small_object_range_limit(mut self, limit: NonZeroUsize) -> Self {
+        self.small_object_range_limit = limit.get();
         self
     }
 
@@ -774,6 +788,28 @@ fn not_found(msg: impl Into<String>) -> anyhow::Error {
     AvailabilityError::NotFound(msg.into()).into()
 }
 
+/// The error for the cert2 at `height`, which this node lacks, if it is because the node stripped it.
+pub(crate) fn stripped_cert2(
+    height: u64,
+    stripped: Option<StrippedHeight>,
+) -> Option<anyhow::Error> {
+    let stripped = stripped.filter(|stripped| stripped.is_cert2_stripped(height))?;
+    let msg = format!(
+        "the cert2 at height {height} is deleted: from height {} to {} this node only keeps the \
+         cert2 of the last block of each epoch",
+        stripped.first_height, stripped.height
+    );
+    Some(AvailabilityError::Stripped(msg).into())
+}
+
+/// The error of a read for catchup. The requester asks its next peer after any error.
+fn catchup_error(err: anyhow::Error) -> anyhow::Error {
+    if err.is::<AvailabilityError>() {
+        return err;
+    }
+    not_found(format!("{err:#}"))
+}
+
 fn bad_request(msg: impl Into<String>) -> anyhow::Error {
     AvailabilityError::BadRequest(msg.into()).into()
 }
@@ -834,7 +870,7 @@ fn validate_ranges(ranges: Vec<Range<u64>>, limit: usize) -> anyhow::Result<Vec<
 // remaining declaration) so a dependency bump that changes the defaults changes enforcement too.
 const NAMESPACE_PROOF_RANGE_LIMIT: u64 = 100;
 
-fn small_object_range_limit() -> usize {
+fn default_small_object_range_limit() -> usize {
     hotshot_query_service::availability::Options::default().small_object_range_limit
 }
 
@@ -847,6 +883,7 @@ impl<D> HotShotAvailabilityApi for NodeApiStateImpl<D>
 where
     D: Deref + Clone + Send + Sync + 'static,
     D::Target: AvailabilityDataSource<SeqTypes>
+        + PrunedHeightDataSource
         + hotshot_query_service::data_source::VersionedDataSource
         + Send
         + Sync,
@@ -876,7 +913,7 @@ where
         from: usize,
         until: usize,
     ) -> anyhow::Result<Vec<LeafQueryData<SeqTypes>>> {
-        enforce_range(from, until, small_object_range_limit())?;
+        enforce_range(from, until, self.small_object_range_limit)?;
         let timeout = FETCH_TIMEOUT;
         let ds = &*self.data_source;
         let stream = ds.get_leaf_range(from..until).await;
@@ -1020,7 +1057,7 @@ where
         from: usize,
         until: usize,
     ) -> anyhow::Result<Vec<VidCommonQueryData<SeqTypes>>> {
-        enforce_range(from, until, small_object_range_limit())?;
+        enforce_range(from, until, self.small_object_range_limit)?;
         let timeout = FETCH_TIMEOUT;
         let ds = &*self.data_source;
         let stream = ds.get_vid_common_range(from..until).await;
@@ -1042,7 +1079,7 @@ where
         &self,
         ranges: Vec<Range<u64>>,
     ) -> anyhow::Result<Vec<LeafQueryData<SeqTypes>>> {
-        let ranges = validate_ranges(ranges, small_object_range_limit())?;
+        let ranges = validate_ranges(ranges, self.small_object_range_limit)?;
 
         // One read when every height is present. A miss falls through to the range endpoints,
         // for their window per height and 404 at the first one missing.
@@ -1088,7 +1125,7 @@ where
         &self,
         ranges: Vec<Range<u64>>,
     ) -> anyhow::Result<Vec<VidCommonQueryData<SeqTypes>>> {
-        let ranges = validate_ranges(ranges, small_object_range_limit())?;
+        let ranges = validate_ranges(ranges, self.small_object_range_limit)?;
 
         let heights: u64 = ranges.iter().map(|range| range.end - range.start).sum();
         if let Ok(mut tx) = self.data_source.read().await
@@ -1268,18 +1305,21 @@ where
 
     async fn get_limits(&self) -> anyhow::Result<HsLimits> {
         Ok(HsLimits {
-            small_object_range_limit: small_object_range_limit(),
+            small_object_range_limit: self.small_object_range_limit,
             large_object_range_limit: large_object_range_limit(),
         })
     }
 
     async fn get_cert2(&self, height: u64) -> anyhow::Result<Option<Certificate2<SeqTypes>>> {
-        Ok(self
-            .data_source
-            .get_cert2(height)
-            .await
-            .with_timeout(FETCH_TIMEOUT)
-            .await)
+        let fetch = self.data_source.get_cert2(height).await;
+        // The data source does not fetch a cert2 it stripped, so waiting for it is no use.
+        if fetch.is_pending()
+            && let Some(err) =
+                stripped_cert2(height, self.data_source.load_stripped_height().await?)
+        {
+            return Err(err);
+        }
+        Ok(fetch.with_timeout(FETCH_TIMEOUT).await)
     }
 
     async fn stream_leaves(
@@ -2438,9 +2478,7 @@ where
 
     async fn get_leaf_chain(&self, height: u64) -> anyhow::Result<Vec<espresso_types::Leaf2>> {
         let ds = &*self.data_source;
-        ds.get_leaf_chain(height)
-            .await
-            .map_err(|err| not_found(format!("{err:#}")))
+        ds.get_leaf_chain(height).await.map_err(catchup_error)
     }
 
     async fn get_cert2(
@@ -2448,10 +2486,7 @@ where
         height: u64,
     ) -> anyhow::Result<espresso_types::Certificate2<SeqTypes>> {
         let ds = &*self.data_source;
-        let response = ds
-            .get_cert2(height)
-            .await
-            .map_err(|err| not_found(format!("{err:#}")))?;
+        let response = ds.get_cert2(height).await.map_err(catchup_error)?;
         response.ok_or_else(|| not_found(format!("no cert2 available for height {height}")))
     }
 
@@ -3170,6 +3205,7 @@ impl<D> v1::LightClientApi for NodeApiStateImpl<D>
 where
     D: Deref + Clone + Send + Sync + 'static,
     D::Target: AvailabilityDataSource<SeqTypes>
+        + PrunedHeightDataSource
         + hotshot_query_service::merklized_state::MerklizedStateDataSource<
             SeqTypes,
             espresso_types::BlockMerkleTree,
@@ -3191,6 +3227,7 @@ where
         &self,
         query: v1::LeafQuery,
         finalized: Option<u64>,
+        inclusion: bool,
     ) -> anyhow::Result<light_client::consensus::leaf::LeafProof> {
         let ds = &*self.data_source;
         let fetch_timeout = FETCH_TIMEOUT;
@@ -3231,14 +3268,27 @@ where
             .await
             .ok_or_else(|| not_found(format!("unknown leaf {requested}")))?;
 
-        crate::api::light_client::get_leaf_proof(
-            ds,
-            requested_leaf,
-            finalized.map(|f| f as usize),
-            fetch_timeout,
-            lc_leaf_proof_chain_limit(),
-        )
-        .await
+        let finalized = finalized.map(|f| f as usize);
+        let chain_limit = self.small_object_range_limit;
+        if inclusion {
+            crate::api::light_client::get_leaf_proof_with_inclusion(
+                ds,
+                requested_leaf,
+                finalized,
+                fetch_timeout,
+                chain_limit,
+            )
+            .await
+        } else {
+            crate::api::light_client::get_leaf_proof(
+                ds,
+                requested_leaf,
+                finalized,
+                fetch_timeout,
+                chain_limit,
+            )
+            .await
+        }
         .map_err(lc_error)
     }
 
@@ -3507,6 +3557,7 @@ impl<D> proto::light_client_service_server::LightClientService for NodeApiStateI
 where
     D: Deref + Clone + Send + Sync + 'static,
     D::Target: AvailabilityDataSource<SeqTypes>
+        + PrunedHeightDataSource
         + hotshot_query_service::merklized_state::MerklizedStateDataSource<
             SeqTypes,
             espresso_types::BlockMerkleTree,
@@ -3534,9 +3585,11 @@ where
             block_hash,
             payload_hash,
             finalized,
+            inclusion,
         } = request.into_inner();
         let query = leaf_query(height, hash, block_hash, payload_hash)?;
-        let proof = <Self as v1::LightClientApi>::get_leaf_proof(self, query, finalized)
+        let inclusion = inclusion.unwrap_or_default();
+        let proof = <Self as v1::LightClientApi>::get_leaf_proof(self, query, finalized, inclusion)
             .await
             .map_err(to_status)?;
         Ok(tonic::Response::new((&proof).into()))
@@ -3557,12 +3610,7 @@ where
         let proof = <Self as v1::LightClientApi>::get_header_proof(self, root, query)
             .await
             .map_err(to_status)?;
-        Ok(tonic::Response::new(
-            proto::LightClientHeaderProofResponse {
-                header: Some(proof.header().into()),
-                proof: Some(proof.proof().into()),
-            },
-        ))
+        Ok(tonic::Response::new((&proof).into()))
     }
 
     async fn get_light_client_stake_table(
@@ -3775,14 +3823,6 @@ fn state_cert_error(err: StateCertFetchError) -> anyhow::Error {
         | StateCertFetchError::ValidationError(_)
         | StateCertFetchError::Other(_) => err.into(),
     }
-}
-
-/// Bounds the leaves in a single leaf proof, and so the memory to build and serialize it.
-///
-/// Tracks the `hotshot_query_service` small-object range limit, so a dependency bump that
-/// changes that default changes this bound too.
-fn lc_leaf_proof_chain_limit() -> usize {
-    hotshot_query_service::availability::Options::default().small_object_range_limit
 }
 
 #[async_trait]
@@ -4054,6 +4094,7 @@ where
     D: Deref + Clone + Send + Sync + 'static,
     // Delegates to both v1 availability traits, so it needs the bounds of both.
     D::Target: AvailabilityDataSource<SeqTypes>
+        + PrunedHeightDataSource
         + hotshot_query_service::data_source::VersionedDataSource
         + hotshot_query_service::node::NodeDataSource<SeqTypes>
         + RequestResponseDataSource<SeqTypes>
@@ -4891,23 +4932,29 @@ mod tests {
     /// Covers the four shapes and all eight arms: every version's vector must select the arm named
     /// after it, and the proto message must carry exactly the fields v1 serializes, so neither a
     /// new protocol version nor a proto edit can add or drop a header field without failing here.
-    /// A version may drop a field its shape still declares, which the shape then renders empty;
-    /// the table names that field so the check stays exact for the rest.
+    /// A shape may declare a field that one of its versions does not carry, which it then renders
+    /// empty or absent; the table names those fields so the check stays exact for the rest.
     #[test]
     fn every_header_version_maps_to_its_arm_and_fields() {
-        for (version, shape, dropped) in [
-            ("v1", "HeaderV1", None),
-            ("v2", "HeaderV1", None),
-            ("v3", "HeaderV3", None),
-            ("v4", "HeaderV4", None),
-            ("v5", "HeaderV5", None),
-            ("v6", "HeaderV5", None),
-            ("v7", "HeaderV5", Some("builder_commitment")),
-            ("v8", "HeaderV5", Some("builder_commitment")),
-        ] {
+        let table: [(&str, &str, &[&str]); 8] = [
+            ("v1", "HeaderV1", &[]),
+            ("v2", "HeaderV1", &[]),
+            ("v3", "HeaderV3", &[]),
+            ("v4", "HeaderV4", &[]),
+            ("v5", "HeaderV5", &["parent_leaf_commitment"]),
+            ("v6", "HeaderV5", &["parent_leaf_commitment"]),
+            (
+                "v7",
+                "HeaderV5",
+                &["builder_commitment", "parent_leaf_commitment"],
+            ),
+            ("v8", "HeaderV5", &["builder_commitment"]),
+        ];
+        for (version, shape, not_carried) in table {
             let (header, fields) = reference_header(version);
             let mut expected = fields.clone();
-            if let Some(field) = dropped {
+            for field in not_carried {
+                assert!(expected.get(field).is_none(), "{version} carries {field}");
                 expected[field] = String::new().into();
             }
             assert_same_fields(shape, &expected);
@@ -5010,11 +5057,13 @@ mod tests {
                 Header::V5(header) => {
                     assert_builder_commitment!(&header);
                     assert_shared_fields!(&header);
+                    assert_eq!(header.parent_leaf_commitment, None);
                     "v5"
                 },
                 Header::V6(header) => {
                     assert_builder_commitment!(&header);
                     assert_shared_fields!(&header);
+                    assert_eq!(header.parent_leaf_commitment, None);
                     "v6"
                 },
                 Header::V7(header) => {
@@ -5023,6 +5072,7 @@ mod tests {
                         "0.7 carries no builder commitment"
                     );
                     assert_shared_fields!(&header);
+                    assert_eq!(header.parent_leaf_commitment, None);
                     "v7"
                 },
                 Header::V8(header) => {
@@ -5031,6 +5081,10 @@ mod tests {
                         "0.8 carries no builder commitment"
                     );
                     assert_shared_fields!(&header);
+                    assert_eq!(
+                        header.parent_leaf_commitment.as_deref().unwrap(),
+                        fields["parent_leaf_commitment"].as_str().unwrap()
+                    );
                     "v8"
                 },
             };
@@ -5041,7 +5095,10 @@ mod tests {
     #[test]
     fn v6_header_mirrors_the_reference_vector() {
         let (header, fields) = reference_header("v6");
-        assert_same_fields("HeaderV5", &fields);
+        let mut expected = fields.clone();
+        // The shape declares it for 0.8.
+        expected["parent_leaf_commitment"] = String::new().into();
+        assert_same_fields("HeaderV5", &expected);
         let proto::HeaderResponse { header: converted } = (&header).into();
         let Some(proto::header_response::Header::V6(converted)) = converted else {
             panic!("a 0.6 header must convert to the V6 arm, got {converted:?}");
@@ -5394,14 +5451,17 @@ mod tests {
 
     #[test]
     fn range_at_limit_is_allowed() {
-        let limit = small_object_range_limit();
+        let limit = default_small_object_range_limit();
         enforce_range(0, limit, limit).unwrap();
         enforce_range(3, limit + 3, limit).unwrap();
     }
 
     #[test]
     fn range_past_limit_is_rejected() {
-        for limit in [small_object_range_limit(), large_object_range_limit()] {
+        for limit in [
+            default_small_object_range_limit(),
+            large_object_range_limit(),
+        ] {
             let err = enforce_range(0, limit + 1, limit).unwrap_err();
             assert!(matches!(
                 err.downcast_ref::<AvailabilityError>(),
@@ -6082,7 +6142,7 @@ mod tests {
     // adopted deliberately rather than silently.
     #[test]
     fn range_limits_track_known_defaults() {
-        assert_eq!(small_object_range_limit(), 500);
+        assert_eq!(default_small_object_range_limit(), 500);
         assert_eq!(large_object_range_limit(), 100);
         assert_eq!(node_window_limit(), 500);
     }

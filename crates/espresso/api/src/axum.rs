@@ -19,7 +19,7 @@ use aide::{
 use axum::{
     Extension, Json, Router,
     body::Bytes,
-    extract::{Path, Request, State, ws::WebSocketUpgrade},
+    extract::{Path, Query, Request, State, ws::WebSocketUpgrade},
     http::{HeaderMap, StatusCode, Uri, header},
     response::{Html, IntoResponse, Response},
     routing::{any, get},
@@ -28,7 +28,7 @@ use http_wire::{
     ContentType, DecodeFailure, WireError, drive_ws_stream, healthcheck_response,
     module_healthcheck_response,
 };
-use schemars::transform::Transform;
+use schemars::{JsonSchema, transform::Transform};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
@@ -955,7 +955,7 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
             Ok(None) => Err(ApiError::NotFound(anyhow::anyhow!(
                 "no cert2 available for height {height}"
             ))),
-            Err(err) => Err(ApiError::Internal(err)),
+            Err(err) => Err(classify_availability_error(err)),
         }
     };
 
@@ -1149,7 +1149,9 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
             routes::v1::LEAF_RANGE_ROUTE,
             get_with(get_leaf_range, |op| {
                 op.summary("Get leaves in range").description(
-                    "Get leaves by position in the ledger, from the given `from` up to `until`.",
+                    "Get leaves by position in the ledger, from the given `from` up to `until`. \
+                     SLH-DSA certificates are in digest form: the signer bits and a digest of the \
+                     signatures.",
                 )
             }),
         )
@@ -1297,7 +1299,7 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
                          ascending and disjoint but need not be contiguous. Answers in full or \
                          not at all, like the range endpoints: heights this node lacks are \
                          fetched from peers, and a 404 means at least one was not available in \
-                         time.",
+                         time. SLH-DSA certificates are in digest form, as in a leaf range.",
                     )
             }),
         )
@@ -1423,7 +1425,8 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
             get_with(stream_leaves, |op| {
                 op.summary("Stream leaves (websocket)").description(
                     "Websocket endpoint: subscribe to a stream of leaves in sequence order, \
-                     starting at the given height.",
+                     starting at the given height. SLH-DSA certificates are in digest form, as in \
+                     a leaf range.",
                 )
             }),
         )
@@ -2548,7 +2551,8 @@ pub(crate) fn router_catchup(state: CatchupState) -> ApiRouter {
                      up the stake table. A new-protocol chain whose leaves take more than one \
                      request-response message (10 MiB of bincode, less 64 KiB) is cut: it still \
                      ends with the finalizing leaf, after a gap, and the rest comes from asking \
-                     again at the first missing height.",
+                     again at the first missing height. SLH-DSA certificates are in digest form, \
+                     as in a leaf range.",
                 )
             }),
         )
@@ -2668,65 +2672,99 @@ pub(crate) fn router_state_signature(state: StateSignatureState) -> ApiRouter {
         .with_state(state)
 }
 
+/// Query parameters of the light-client leaf routes.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct LeafProofParams {
+    /// Whether the client accepts a proof through the header after the leaf. Clients that do not
+    /// know that kind of proof do not ask for it.
+    #[serde(default)]
+    inclusion: bool,
+}
+
 pub(crate) fn router_light_client(state: LightClientState) -> ApiRouter {
     // Light-client handlers
-    let lc_leaf_by_height = |State(state): State<LightClientState>, Path(height): Path<u64>| async move {
+    let lc_leaf_by_height = |State(state): State<LightClientState>,
+                             Path(height): Path<u64>,
+                             Query(params): Query<LeafProofParams>| async move {
         state
-            .get_leaf_proof(v1::LeafQuery::Height(height), None)
+            .get_leaf_proof(v1::LeafQuery::Height(height), None, params.inclusion)
             .await
             .map(ApiJson)
             .map_err(classify_availability_error)
     };
 
     let lc_leaf_by_height_finalized =
-        |State(state): State<LightClientState>, Path((height, finalized)): Path<(u64, u64)>| async move {
+        |State(state): State<LightClientState>,
+         Path((height, finalized)): Path<(u64, u64)>,
+         Query(params): Query<LeafProofParams>| async move {
             state
-                .get_leaf_proof(v1::LeafQuery::Height(height), Some(finalized))
+                .get_leaf_proof(
+                    v1::LeafQuery::Height(height),
+                    Some(finalized),
+                    params.inclusion,
+                )
                 .await
                 .map(ApiJson)
                 .map_err(classify_availability_error)
         };
 
-    let lc_leaf_by_hash = |State(state): State<LightClientState>, Path(hash): Path<String>| async move {
+    let lc_leaf_by_hash = |State(state): State<LightClientState>,
+                           Path(hash): Path<String>,
+                           Query(params): Query<LeafProofParams>| async move {
         state
-            .get_leaf_proof(v1::LeafQuery::Hash(hash), None)
+            .get_leaf_proof(v1::LeafQuery::Hash(hash), None, params.inclusion)
             .await
             .map(ApiJson)
             .map_err(classify_availability_error)
     };
 
     let lc_leaf_by_hash_finalized =
-        |State(state): State<LightClientState>, Path((hash, finalized)): Path<(String, u64)>| async move {
+        |State(state): State<LightClientState>,
+         Path((hash, finalized)): Path<(String, u64)>,
+         Query(params): Query<LeafProofParams>| async move {
             state
-                .get_leaf_proof(v1::LeafQuery::Hash(hash), Some(finalized))
+                .get_leaf_proof(v1::LeafQuery::Hash(hash), Some(finalized), params.inclusion)
                 .await
                 .map(ApiJson)
                 .map_err(classify_availability_error)
         };
 
-    let lc_leaf_by_block_hash = |State(state): State<LightClientState>,
-                                 Path(block_hash): Path<String>| async move {
-        state
-            .get_leaf_proof(v1::LeafQuery::BlockHash(block_hash), None)
-            .await
-            .map(ApiJson)
-            .map_err(classify_availability_error)
-    };
+    let lc_leaf_by_block_hash =
+        |State(state): State<LightClientState>,
+         Path(block_hash): Path<String>,
+         Query(params): Query<LeafProofParams>| async move {
+            state
+                .get_leaf_proof(v1::LeafQuery::BlockHash(block_hash), None, params.inclusion)
+                .await
+                .map(ApiJson)
+                .map_err(classify_availability_error)
+        };
 
     let lc_leaf_by_block_hash_finalized =
         |State(state): State<LightClientState>,
-         Path((block_hash, finalized)): Path<(String, u64)>| async move {
+         Path((block_hash, finalized)): Path<(String, u64)>,
+         Query(params): Query<LeafProofParams>| async move {
             state
-                .get_leaf_proof(v1::LeafQuery::BlockHash(block_hash), Some(finalized))
+                .get_leaf_proof(
+                    v1::LeafQuery::BlockHash(block_hash),
+                    Some(finalized),
+                    params.inclusion,
+                )
                 .await
                 .map(ApiJson)
                 .map_err(classify_availability_error)
         };
 
     let lc_leaf_by_payload_hash =
-        |State(state): State<LightClientState>, Path(payload_hash): Path<String>| async move {
+        |State(state): State<LightClientState>,
+         Path(payload_hash): Path<String>,
+         Query(params): Query<LeafProofParams>| async move {
             state
-                .get_leaf_proof(v1::LeafQuery::PayloadHash(payload_hash), None)
+                .get_leaf_proof(
+                    v1::LeafQuery::PayloadHash(payload_hash),
+                    None,
+                    params.inclusion,
+                )
                 .await
                 .map(ApiJson)
                 .map_err(classify_availability_error)
@@ -2734,9 +2772,14 @@ pub(crate) fn router_light_client(state: LightClientState) -> ApiRouter {
 
     let lc_leaf_by_payload_hash_finalized =
         |State(state): State<LightClientState>,
-         Path((payload_hash, finalized)): Path<(String, u64)>| async move {
+         Path((payload_hash, finalized)): Path<(String, u64)>,
+         Query(params): Query<LeafProofParams>| async move {
             state
-                .get_leaf_proof(v1::LeafQuery::PayloadHash(payload_hash), Some(finalized))
+                .get_leaf_proof(
+                    v1::LeafQuery::PayloadHash(payload_hash),
+                    Some(finalized),
+                    params.inclusion,
+                )
                 .await
                 .map(ApiJson)
                 .map_err(classify_availability_error)
@@ -4585,10 +4628,12 @@ mod tests {
     impl v1::LightClientApi for MockState {
         async fn get_leaf_proof(
             &self,
-            _query: v1::LeafQuery,
-            _finalized: Option<u64>,
+            query: v1::LeafQuery,
+            finalized: Option<u64>,
+            inclusion: bool,
         ) -> anyhow::Result<light_client::consensus::leaf::LeafProof> {
-            unimplemented!()
+            // An error body carries the parameters back, which an empty proof would not.
+            anyhow::bail!("{query:?} {finalized:?} {inclusion}")
         }
         async fn get_header_proof(
             &self,
@@ -4737,6 +4782,40 @@ mod tests {
             .await
             .expect("read response body");
         String::from_utf8(bytes.to_vec()).expect("response body is utf8")
+    }
+
+    /// Every way of naming a leaf takes the `inclusion` parameter, and a client that does not send it
+    /// does not opt in.
+    #[tokio::test]
+    async fn v1_leaf_proof_routes_take_the_inclusion_parameter() {
+        let router = create_router_v1(MockState);
+        for (path, query) in [
+            ("5", "Height(5)"),
+            ("hash/H", "Hash(\\\"H\\\")"),
+            ("block-hash/H", "BlockHash(\\\"H\\\")"),
+            ("payload-hash/H", "PayloadHash(\\\"H\\\")"),
+        ] {
+            for (path, finalized) in [(path.to_string(), "None"), (format!("{path}/7"), "Some(7)")]
+            {
+                for (params, inclusion) in [
+                    ("", "false"),
+                    ("?inclusion=false", "false"),
+                    ("?inclusion=true", "true"),
+                ] {
+                    let uri = format!("/v1/light-client/leaf/{path}{params}");
+                    let req = Request::builder()
+                        .uri(&uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                    let resp = tower::ServiceExt::oneshot(router.clone(), req)
+                        .await
+                        .unwrap();
+                    let body = body_string(resp).await;
+                    let expected = format!("{query} {finalized} {inclusion}");
+                    assert!(body.contains(&expected), "{uri}: {body}");
+                }
+            }
+        }
     }
 
     /// Checks that every response carries

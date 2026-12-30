@@ -3049,7 +3049,9 @@ mod api_tests {
         },
         event::LeafInfo,
         message::Proposal,
-        simple_certificate::{CertificatePair, QuorumCertificate2},
+        new_protocol::CoordinatorEvent,
+        simple_certificate::{Certificate2, CertificatePair, QuorumCertificate2},
+        simple_vote::Vote2Data,
         traits::{
             EncodeBytes,
             signature_key::{SchemeId, SignatureKey},
@@ -3583,6 +3585,123 @@ mod api_tests {
         assert_eq!(leaf, data_source.get_leaf(1).await.await.leaf().clone());
         assert!(data_source.get_vid_common(1).await.is_pending());
         assert!(data_source.get_block(1).await.is_pending());
+    }
+
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_configured_range_limit_is_enforced_and_advertised() {
+        use data_source::SequencerDataSource;
+        use espresso_api::v1::HotShotAvailabilityApi;
+        use state::NodeApiStateImpl;
+
+        type D = crate::api::sql::sqlite::DataSource;
+        let storage = D::create_storage().await;
+        let data_source = D::create(D::persistence_options(&storage), Default::default(), false)
+            .await
+            .unwrap();
+        let state = NodeApiStateImpl::new(Arc::new(data_source))
+            .with_small_object_range_limit(3.try_into().unwrap());
+
+        assert_eq!(
+            state.get_limits().await.unwrap().small_object_range_limit,
+            3
+        );
+        let err = |res: anyhow::Result<_>| res.map(|_: Vec<_>| ()).unwrap_err().to_string();
+        // Within the limit the missing leaves are the error, not the range.
+        assert!(!err(state.get_leaf_range(1, 4).await).contains("exceeds limit"));
+        assert!(err(state.get_leaf_range(1, 5).await).contains("exceeds limit 3"));
+    }
+
+    /// The last block of an epoch gets its cert2 row when a later block's cert2 decides it. The
+    /// cert2 has to survive the decide event, consensus storage and the replay to get there.
+    #[rstest_reuse::apply(testable_sequencer_data_source)]
+    pub async fn test_boundary_ancestor_gets_its_cert2_row<D>(_d: PhantomData<D>)
+    where
+        D: TestableSequencerDataSource + Debug + 'static,
+    {
+        let storage = D::create_storage().await;
+        let persistence = D::persistence_options(&storage).create().await.unwrap();
+        let data_source: Arc<StorageState<_>> = Arc::new(StorageState::new(
+            D::create(D::persistence_options(&storage), Default::default(), false)
+                .await
+                .unwrap(),
+            ApiState::new(future::pending()),
+        ));
+        let consumer = ApiEventConsumer::from(data_source.clone());
+
+        let node_state = NodeState::mock().with_genesis_version(NEW_PROTOCOL_VERSION);
+        let mut leaf =
+            Leaf2::genesis(&ValidatedState::default(), &node_state, TEST_UPGRADE.base).await;
+        let mut qc =
+            QuorumCertificate2::genesis(&ValidatedState::default(), &node_state, TEST_UPGRADE)
+                .await;
+        let mut chain = vec![(leaf.clone(), qc.clone())];
+        for _ in 0..3 {
+            let mut block_header = leaf.block_header().clone();
+            *block_header.height_mut() += 1;
+            leaf = Leaf2::from_quorum_proposal(&QuorumProposalWrapper {
+                proposal: QuorumProposal2 {
+                    block_header,
+                    view_number: leaf.view_number() + 1,
+                    justify_qc: qc.clone(),
+                    upgrade_certificate: None,
+                    view_change_evidence: None,
+                    next_drb_result: None,
+                    next_epoch_justify_qc: None,
+                    epoch: None,
+                    state_cert: None,
+                },
+            });
+            qc.view_number = leaf.view_number();
+            qc.data.leaf_commit = Committable::commit(&leaf);
+            chain.push((leaf.clone(), qc.clone()));
+        }
+        let cert2 = |height: usize, view: u64| {
+            let data = Vote2Data {
+                leaf_commit: Committable::commit(&chain[height].0),
+                epoch: EpochNumber::new(1),
+                block_number: height as u64,
+            };
+            Certificate2::new(
+                data.clone(),
+                data.commit(),
+                ViewNumber::new(view),
+                None,
+                PhantomData,
+            )
+        };
+
+        // Block 2 ends an epoch. Its cert2 comes from a re-vote, at a later view than the block.
+        let boundary = cert2(2, 5);
+        let newest = cert2(3, 3);
+        let decide = |heights: std::ops::RangeInclusive<usize>, cert2, boundary_cert2s| {
+            CoordinatorEvent::NewDecide {
+                cert1: chain[*heights.end()].1.clone(),
+                leaf_infos: chain[heights]
+                    .iter()
+                    .rev()
+                    .map(|(leaf, _)| leaf_info(leaf.clone()))
+                    .collect(),
+                cert2,
+                boundary_cert2s,
+            }
+        };
+        for event in [
+            decide(0..=0, None, vec![]),
+            decide(1..=3, Some(newest.clone()), vec![boundary.clone()]),
+        ] {
+            let view = persistence.persist_event(&event, &consumer).await.unwrap();
+            persistence
+                .process_decided_events(view, &consumer)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(data_source.get_leaf(3).await.await.leaf(), &chain[3].0);
+        let mut stored = vec![];
+        for height in 0..=3 {
+            stored.push(data_source.get_cert2(height).await.try_resolve().ok());
+        }
+        assert_eq!(stored, [None, None, Some(boundary), Some(newest)]);
     }
 
     fn leaf_info(leaf: Leaf2) -> LeafInfo<SeqTypes> {

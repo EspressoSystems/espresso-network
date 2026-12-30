@@ -284,6 +284,10 @@ where
         id: BlockId<Types>,
     ) -> QueryResult<VidCommonMetadata<Types>>;
 
+    /// The leaves in `range`, with their SLH-DSA certificates in digest form.
+    ///
+    /// The signatures of a few hundred leaves are over a gigabyte, so only
+    /// [`get_leaf`](Self::get_leaf) returns them.
     async fn get_leaf_range<R>(
         &mut self,
         range: R,
@@ -340,6 +344,8 @@ where
     /// These serve peers catching up over a fragmented set of heights, where the cost being
     /// avoided is one round trip per fragment. Answer the whole set in as few reads as the backend
     /// allows, and never fetch on a miss: an absent height is simply left out.
+    ///
+    /// The leaves come in digest form, as from [`get_leaf_range`](Self::get_leaf_range).
     async fn get_leaf_ranges(
         &mut self,
         ranges: &[Range<u64>],

@@ -33,6 +33,8 @@ pub(super) mod availability;
 pub(super) mod explorer;
 #[path = "queries/node.rs"]
 pub(super) mod node;
+#[path = "queries/signatures.rs"]
+pub(in crate::data_source::storage::sql) mod signatures;
 #[path = "queries/state.rs"]
 pub(in crate::data_source::storage::sql) mod state;
 

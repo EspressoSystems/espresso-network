@@ -63,8 +63,8 @@ use crate::{
     coordinator::Coordinator,
     helpers::{proposal_commitment, test_timeout_epoch_lock, test_upgrade_lock},
     message::{
-        Certificate1, ConsensusMessage, Message, MessageType, ProposalFetchMessage, TimeoutVote,
-        Unchecked,
+        Certificate1, Certificate2, ConsensusMessage, Message, MessageType, ProposalFetchMessage,
+        TimeoutVote, Unchecked,
     },
     network::Cliquenet,
     storage::{NewProtocolStorage, Storage, StorageOutput},
@@ -953,6 +953,14 @@ impl NewProtocolStorage<TestTypes> for DaRecorder {
 
     async fn load_boundary_qc2(&self) -> anyhow::Result<Option<Certificate1<TestTypes>>> {
         NewProtocolStorage::load_boundary_qc2(&self.inner).await
+    }
+
+    async fn append_boundary_cert2(
+        &self,
+        leaf_view: ViewNumber,
+        cert2: Certificate2<TestTypes>,
+    ) -> anyhow::Result<()> {
+        NewProtocolStorage::append_boundary_cert2(&self.inner, leaf_view, cert2).await
     }
 }
 

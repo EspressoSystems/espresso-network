@@ -12,6 +12,9 @@ use hotshot_query_service::{
 /// shorter than that.
 pub const DEFAULT_ARCHIVE_STATE_MIN_RETENTION: u64 = 500_000;
 
+/// So that the signatures of a completed epoch are there for at least one more.
+pub const DEFAULT_STRIP_SIGNATURES_RETAINED_EPOCHS: u64 = 1;
+
 /// Options for Postgres-backed persistence.
 #[derive(Parser, Clone, Derivative)]
 #[derivative(Debug)]
@@ -157,6 +160,7 @@ pub struct Options {
     /// - minimum_retention: 1 day
     /// - target_retention: 7 days
     /// - batch_size: 100
+    /// - batch_bytes: 100 MB
     /// - max_usage: 80%
     /// - interval: 1 hour
     ///
@@ -255,6 +259,27 @@ pub struct Options {
     /// Disables the state garbage collector that archive nodes run by default.
     #[clap(long, env = "ESPRESSO_NODE_ARCHIVE_FULL_STATE")]
     pub(crate) archive_full_state: bool,
+
+    /// Delete the SLH-DSA signatures of old certificates from the query database.
+    ///
+    /// The signatures are nearly all of the size of a leaf. Every epoch older than
+    /// ESPRESSO_NODE_STRIP_SIGNATURES_RETAINED_EPOCHS loses them for good, and its certificates are
+    /// served in digest form. The finality certificate (cert2) of the last block of each epoch
+    /// keeps its signatures, as it proves the whole epoch, and the other ones are deleted.
+    ///
+    /// A pruned node strips the epochs it has not pruned yet in the same way.
+    #[clap(long, env = "ESPRESSO_NODE_STRIP_SIGNATURES")]
+    pub(crate) strip_signatures: bool,
+
+    /// How many completed epochs before the current one keep their signatures.
+    ///
+    /// The current epoch always keeps them, so 0 strips an epoch as soon as the next one starts.
+    #[clap(
+        long,
+        env = "ESPRESSO_NODE_STRIP_SIGNATURES_RETAINED_EPOCHS",
+        default_value_t = DEFAULT_STRIP_SIGNATURES_RETAINED_EPOCHS
+    )]
+    pub(crate) strip_signatures_retained_epochs: u64,
 
     /// Turns on leaf only data storage
     ///
@@ -401,6 +426,8 @@ impl From<SqliteOptions> for Options {
             archive: false,
             archive_state_min_retention: DEFAULT_ARCHIVE_STATE_MIN_RETENTION,
             archive_full_state: false,
+            strip_signatures: false,
+            strip_signatures_retained_epochs: DEFAULT_STRIP_SIGNATURES_RETAINED_EPOCHS,
             lightweight: false,
             min_connections: 0,
             query_min_connections: None,
@@ -465,6 +492,13 @@ pub struct PruningOptions {
     #[clap(long, env = "ESPRESSO_NODE_PRUNER_BATCH_SIZE")]
     pub(crate) batch_size: Option<u64>,
 
+    /// Most bytes of certificates and payloads to delete in a single transaction (default 100 MB).
+    ///
+    /// Applies together with the batch size: a batch ends at whichever limit it reaches first, but
+    /// always holds at least one block.
+    #[clap(long, env = "ESPRESSO_NODE_PRUNER_BATCH_BYTES")]
+    pub(crate) batch_bytes: Option<u64>,
+
     /// Maximum disk usage (in basis points).
     ///
     /// Pruning stops once the disk usage falls below this value, even if
@@ -514,6 +548,9 @@ impl From<PruningOptions> for PrunerCfg {
         }
         if let Some(batch) = opt.batch_size {
             cfg = cfg.with_batch_size(batch);
+        }
+        if let Some(bytes) = opt.batch_bytes {
+            cfg = cfg.with_batch_bytes(bytes);
         }
         if let Some(max) = opt.max_usage {
             cfg = cfg.with_max_usage(max);

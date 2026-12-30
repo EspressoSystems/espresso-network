@@ -136,6 +136,7 @@
     "ns_table": {
       "bytes": "AwAAAO7/wAAcBgAAobC5EkAOAABksAWiXBQAAA=="
     },
+    "parent_leaf_commitment": "COMMIT~AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQGG",
     "payload_commitment": "AvidmGf2Commit~BhlC0rXWdD8JQu-Qgwf9XQrvDC2uYRkLAf4J4RA6F1pO",
     "reward_merkle_tree_root": "MERKLE_COMM~AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACgAAAAAAAAAAAAAAAAAAAARw",
     "timestamp": 789,

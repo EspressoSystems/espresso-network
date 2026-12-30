@@ -125,14 +125,16 @@ descriptor set is exported as `espresso_api::FILE_DESCRIPTOR_SET`).
   way of naming a leaf or header, v2 has one request with alternative fields, and a known-finalized height is an
   optional field rather than a second route. Every proof is typed, built from the messages `availability` and
   `merklized-state` already publish, so a leaf proof is its leaf chain plus a `FinalityProof` whose arm names the commit
-  rule. Stake table events carry the contract's fields under their proto names (`bls_vk`, so `blsVk` in JSON, where the
-  contract writes `blsVK`), with curve coordinates as `0x`-prefixed hex, amounts and timestamps as decimal strings, and
-  signature and key bytes as `bytes`, base64 in JSON, where v1 writes `0x` hex. `undelegation_id` is a `uint64`, which
-  JSON also writes as a decimal string. The multi-namespace route takes its namespace list in a body rather than v1's
-  TaggedBase64 path segment, so it caps the list at 100 distinct namespaces where v1 is capped by the URL length. v1's
-  batch `payload/ranges` is `POST /v2/light-client/payload-ranges`. A range of payloads or namespace proofs is one
-  response message, so a large one can exceed a gRPC client's default 4 MB decode limit. Like the v1 module it is served
-  on every SQL query node.
+  rule. The `inclusion` arm proves a leaf by the header after it instead, and is served only to a client that sets
+  `inclusion`, on v1 as the query parameter `?inclusion=true`, since older clients cannot decode it. Stake table events
+  carry the contract's fields under their proto names (`bls_vk`, so `blsVk` in JSON, where the contract writes `blsVK`),
+  with curve coordinates as `0x`-prefixed hex, amounts and timestamps as decimal strings, and signature and key bytes as
+  `bytes`, base64 in JSON, where v1 writes `0x` hex. `undelegation_id` is a `uint64`, which JSON also writes as a
+  decimal string. The multi-namespace route takes its namespace list in a body rather than v1's TaggedBase64 path
+  segment, so it caps the list at 100 distinct namespaces where v1 is capped by the URL length. v1's batch
+  `payload/ranges` is `POST /v2/light-client/payload-ranges`. A range of payloads or namespace proofs is one response
+  message, so a large one can exceed a gRPC client's default 4 MB decode limit. Like the v1 module it is served on every
+  SQL query node.
 
 Everything else a client needs is still on v1. Every route in the OpenAPI document is a route `serve_axum` mounts: the
 tests in `crates/espresso/api/src/axum.rs` pin the documented set to a reviewed route list and probe each documented

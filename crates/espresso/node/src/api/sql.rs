@@ -1,9 +1,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use async_trait::async_trait;
 use committable::{Commitment, Committable};
 use espresso_types::{
@@ -22,15 +23,16 @@ use futures::future::Future;
 use hotshot_metrics::Metrics;
 use hotshot_new_protocol::network::MIN_MESSAGE_LIMIT;
 use hotshot_query_service::{
-    QueryResult, Resolvable,
-    availability::LeafId,
+    QueryError, QueryResult, Resolvable,
+    availability::{AvailabilityDataSource, LeafId, LeafQueryData},
     data_source::{
         VersionedDataSource,
         storage::{
             AvailabilityStorage, MerklizedStateStorage, NodeStorage,
-            pruning::{PrunerCfg, PrunerConfig},
+            pruning::{PrunedHeightStorage as _, PrunerCfg, PrunerConfig},
         },
     },
+    fetching::{self, request::Certificate2Request},
     merklized_state::Snapshot,
     status::HasMetrics as _,
 };
@@ -57,8 +59,8 @@ use versions::{
 use super::{
     persistence::{BackendOptions as _, Options},
     qs::{
-        Backend as _, Config, Db, DbKind, SqlDataSource, SqlStorage, Transaction, TransactionMode,
-        Write, query_as,
+        Backend as _, Config, Db, DbKind, SqlDataSource, SqlStorage, StripCfg, Transaction,
+        TransactionMode, UnprovenEpoch, UnprovenReason, Write, query_as,
     },
 };
 use crate::{
@@ -68,7 +70,7 @@ use crate::{
         RewardMerkleTreeV2Data,
         data_source::{DataSourceOptions, NodeStateDataSource as _, Provider, SequencerDataSource},
         options::{self, Query, get_public_env_vars, init_query_data_source},
-        state::NodeApiStateImpl,
+        state::{NodeApiStateImpl, stripped_cert2},
         update::{ApiEventConsumer, ApiSink},
     },
     catchup::{CatchupStorage, NullStateCatchup},
@@ -178,6 +180,7 @@ pub(in crate::api) async fn init_query_module(
         .with_vid_common_provider(db_provider);
     // If that fails, fetch missing data from peers.
     let light_client_db = mod_opt.light_client_db(&query_opt)?;
+    let small_object_range_limit = query_opt.small_object_range_limit;
     let light_client = Arc::new(LightClientProvider::new(
         query_opt.peers,
         state.clone(),
@@ -190,6 +193,16 @@ pub(in crate::api) async fn init_query_module(
     let ds = DataSource::create(mod_opt.clone(), provider, false).await?;
     let inner_storage = ds.inner();
     tasks.spawn("process_metrics", ProcessMetrics::new(ds.metrics()).run());
+    if let Some(stripper) = SignatureStripper::new(&mod_opt) {
+        let epoch_height = {
+            let state = state.clone();
+            async move { state.node_state().await.epoch_height }
+        };
+        tasks.spawn(
+            "signature stripping",
+            stripper.run(ds.clone(), Arc::clone(&light_client), epoch_height),
+        );
+    }
     let (registry, ds) = init_query_data_source(ds, state.clone());
     light_client.set_metrics(registry.clone());
 
@@ -236,6 +249,9 @@ pub(in crate::api) async fn init_query_module(
         .with_public_node_config(node_cfg);
     if let Some(ranges_concurrency) = ranges_concurrency {
         api_state = api_state.with_ranges_concurrency(ranges_concurrency);
+    }
+    if let Some(limit) = small_object_range_limit {
+        api_state = api_state.with_small_object_range_limit(limit);
     }
     let tonic_state = api_state.clone();
     tasks.spawn("API server", async move {
@@ -308,6 +324,138 @@ impl ArchiveStateGc {
         storage
             .prune_state_below(history_start, self.min_retention, &self.cfg)
             .await
+    }
+}
+
+/// The pause between two runs of the [`SignatureStripper`]. One with nothing to delete only makes
+/// a few lookups by key.
+const STRIP_INTERVAL: Duration = Duration::from_secs(300);
+
+/// How long the [`SignatureStripper`] waits for a leaf from peers before it pauses.
+const LEAF_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Deletes the signatures of old SLH-DSA certificates from the query database, see
+/// [`SqlStorage::strip_signatures`].
+#[derive(Clone, Copy, Debug)]
+pub struct SignatureStripper {
+    retained_epochs: u64,
+}
+
+impl SignatureStripper {
+    /// `None` unless `opt` turns stripping on.
+    pub fn new(opt: &SqlOptions) -> Option<Self> {
+        opt.strip_signatures.then_some(Self {
+            retained_epochs: opt.strip_signatures_retained_epochs,
+        })
+    }
+
+    /// Strips each epoch of `ds` once it is old enough, for as long as the node runs.
+    ///
+    /// It asks `peers` for a cert2 that ends an epoch and is missing. The data source itself would
+    /// not do in every case: a lightweight one fetches no cert2s, and others do not fetch one that
+    /// is stored without its signatures.
+    pub async fn run<P>(
+        self,
+        ds: DataSource,
+        peers: P,
+        epoch_height: impl Future<Output = Option<u64>>,
+    ) where
+        P: fetching::Provider<SeqTypes, Certificate2Request>,
+    {
+        let Some(epoch_height) = epoch_height.await else {
+            tracing::warn!("signatures are not deleted, as this network has no epochs");
+            return;
+        };
+        let cfg = StripCfg {
+            epoch_height,
+            retained_epochs: self.retained_epochs,
+        };
+        let storage = ds.inner();
+        let mut last_fetched = None;
+        loop {
+            match storage.strip_signatures::<SeqTypes>(&cfg).await {
+                Ok(None) => {},
+                Ok(Some(epoch)) => {
+                    match Self::fetch_missing(&ds, &peers, &cfg, &epoch).await {
+                        // Go on at once, unless what was fetched for this did not help before.
+                        Ok(()) if last_fetched.as_ref() != Some(&epoch) => {
+                            last_fetched = Some(epoch);
+                            continue;
+                        },
+                        Ok(()) => {},
+                        Err(err) => {
+                            let height = epoch.height;
+                            tracing::warn!(height, "the epoch still keeps its signatures: {err:#}")
+                        },
+                    }
+                },
+                Err(err) => tracing::warn!("deleting old signatures failed: {err:#}"),
+            }
+            sleep(STRIP_INTERVAL).await;
+        }
+    }
+
+    /// Logs why `epoch` keeps its signatures, and asks peers for what is missing or wrong.
+    async fn fetch_missing<P>(
+        ds: &DataSource,
+        peers: &P,
+        cfg: &StripCfg,
+        epoch: &UnprovenEpoch,
+    ) -> anyhow::Result<()>
+    where
+        P: fetching::Provider<SeqTypes, Certificate2Request>,
+    {
+        let height = epoch.height;
+        match &epoch.reason {
+            UnprovenReason::MissingLeaf => {
+                tracing::warn!(
+                    height,
+                    "the leaf of the last block of an epoch is missing, so no signatures are \
+                     deleted from that epoch on; asking peers for it"
+                );
+                let leaf = AvailabilityDataSource::get_leaf(ds, height as usize).await;
+                leaf.with_timeout(LEAF_FETCH_TIMEOUT)
+                    .await
+                    .context("no peer sent the leaf")?;
+                Ok(())
+            },
+            UnprovenReason::MissingCert2 => {
+                tracing::warn!(
+                    height,
+                    "the cert2 of the last block of an epoch is missing, so no signatures are \
+                     deleted from that epoch on; asking peers for it"
+                );
+                Self::fetch_cert2(&ds.inner(), peers, cfg, height).await
+            },
+            UnprovenReason::MismatchedCert2(mismatch) => {
+                tracing::error!(
+                    height,
+                    mismatch,
+                    "the cert2 of the last block of an epoch does not match the stored leaf, so \
+                     no signatures are deleted from that epoch on; the stored data is corrupted \
+                     or forged; asking peers for a cert2 that matches"
+                );
+                Self::fetch_cert2(&ds.inner(), peers, cfg, height).await
+            },
+        }
+    }
+
+    /// Stores the cert2 that peers have for `height`, if it certifies the stored leaf.
+    async fn fetch_cert2<P>(
+        storage: &SqlStorage,
+        peers: &P,
+        cfg: &StripCfg,
+        height: u64,
+    ) -> anyhow::Result<()>
+    where
+        P: fetching::Provider<SeqTypes, Certificate2Request>,
+    {
+        let cert2 = peers
+            .fetch(Certificate2Request { height })
+            .await
+            .flatten()
+            .context("no peer sent it")?;
+        storage.store_epoch_end_cert2(cfg, height, cert2).await
     }
 }
 
@@ -832,8 +980,6 @@ where
     Mode: TransactionMode,
     E: std::error::Error + Send + Sync + 'static,
 {
-    use hotshot_query_service::data_source::storage::pruning::PrunedHeightStorage as _;
-
     let pruned = tx.load_pruned_height().await.with_context(|| {
         format!("{missing} ({err:#}), and loading the data pruned height failed")
     })?;
@@ -854,6 +1000,10 @@ pub(crate) const LEAF_CHAIN_RESPONSE_BYTES: usize = MIN_MESSAGE_LIMIT.get() - 64
 /// `Certificate2` at or above `height` finalizes. When they do not fit, the run is cut and the
 /// finalizing leaf still ends it. The leaf at `height` and the finalizing leaf are always
 /// returned. A legacy leaf gets the 3-chain that decides it.
+///
+/// SLH-DSA certificates are in digest form, even while this node has their signatures. The
+/// requester verifies the signatures of the `Certificate2` alone, and the leaves by their hashes.
+/// No release that runs protocol version 0.8 checks more.
 pub(crate) async fn leaf_chain_within(
     storage: &SqlStorage,
     height: u64,
@@ -882,10 +1032,11 @@ async fn new_protocol_leaf_chain<Mode: TransactionMode>(
     max_bytes: usize,
 ) -> anyhow::Result<Vec<Leaf2>> {
     let height = leaf.height();
-    let cert2: espresso_types::Certificate2<SeqTypes> =
-        tx.load_earliest_cert2(height).await?.context(format!(
-            "no cert2 available for new-protocol leaf at {height}"
-        ))?;
+    let cert2: Option<espresso_types::Certificate2<SeqTypes>> =
+        tx.load_earliest_cert2(height).await?;
+    let Some(cert2) = cert2 else {
+        return Err(missing_cert2(tx, height).await?);
+    };
     let final_height = cert2.data.block_number;
     if final_height <= height {
         return Ok(vec![leaf]);
@@ -929,6 +1080,15 @@ async fn new_protocol_leaf_chain<Mode: TransactionMode>(
     }
     leaves.push(final_leaf);
     Ok(leaves)
+}
+
+/// The error for a cert2 at `height` that is not stored, which says so if it was stripped.
+async fn missing_cert2<Mode: TransactionMode>(
+    tx: &mut Transaction<Mode>,
+    height: u64,
+) -> anyhow::Result<anyhow::Error> {
+    let stripped = stripped_cert2(height, tx.load_stripped_height().await?);
+    Ok(stripped.unwrap_or_else(|| anyhow!("no cert2 available for new-protocol leaf at {height}")))
 }
 
 /// The most heights read with one query while a leaf chain is built, so a chain of small leaves
@@ -986,13 +1146,14 @@ async fn legacy_leaf_chain<Mode: TransactionMode>(
     Ok(chain)
 }
 
+/// The leaf at `height`, with its SLH-DSA certificates in digest form.
 async fn load_leaf<Mode: TransactionMode>(
     tx: &mut Transaction<Mode>,
     height: u64,
 ) -> QueryResult<Leaf2> {
-    let leaf = tx
-        .get_leaf(LeafId::<SeqTypes>::from(height as usize))
-        .await?;
+    let height = height as usize;
+    let mut leaves = tx.get_leaf_range(height..=height).await?;
+    let leaf: LeafQueryData<SeqTypes> = leaves.pop().ok_or(QueryError::NotFound)??;
     Ok(leaf.leaf().clone())
 }
 
@@ -1214,7 +1375,13 @@ impl CatchupStorage for SqlStorage {
             .read()
             .await
             .context("opening transaction to fetch cert2")?;
-        Ok(tx.load_cert2(height).await?)
+        let cert2 = tx.load_cert2(height).await?;
+        if cert2.is_none()
+            && let Some(err) = stripped_cert2(height, tx.load_stripped_height().await?)
+        {
+            return Err(err);
+        }
+        Ok(cert2)
     }
 
     async fn get_leaf(&self, height: u64) -> anyhow::Result<Leaf2> {
@@ -2354,7 +2521,7 @@ pub(crate) mod impl_testable_data_source {
             Transaction as _,
             storage::{
                 MerklizedStateHeightStorage as _, SerializableRetry as _,
-                UpdateAvailabilityStorage as _, pruning::PrunedHeightStorage as _,
+                UpdateAvailabilityStorage as _, pruning::StrippedHeight,
                 sql::StorageConnectionType,
             },
         },
@@ -2495,6 +2662,36 @@ pub(crate) mod impl_testable_data_source {
             tx.commit().await
         }
 
+        async fn set_stripped_height(
+            db: &SqlStorage,
+            stripped: StrippedHeight,
+        ) -> anyhow::Result<()> {
+            let mut tx = db.write().await?;
+            tx.upsert(
+                "stripped_height",
+                ["id", "first_height", "last_height", "epoch_height"],
+                ["id"],
+                [(
+                    1,
+                    stripped.first_height as i64,
+                    stripped.height as i64,
+                    stripped.epoch_height as i64,
+                )],
+            )
+            .await?;
+            tx.commit().await
+        }
+
+        async fn strip_signatures(db: &SqlStorage, epoch_height: u64) -> anyhow::Result<()> {
+            let cfg = StripCfg {
+                epoch_height,
+                retained_epochs: 0,
+            };
+            let unproven = db.strip_signatures::<SeqTypes>(&cfg).await?;
+            ensure!(unproven.is_none(), "signatures are kept: {unproven:?}");
+            Ok(())
+        }
+
         // The node may be writing new blocks meanwhile, so a serialization conflict is retried.
         async fn prune_data_to(db: &SqlStorage, pruned: u64) -> anyhow::Result<()> {
             serializable_retry!(db, || async {
@@ -2606,49 +2803,120 @@ pub(crate) mod impl_testable_data_source {
 
 #[cfg(test)]
 mod tests {
-    use std::{marker::PhantomData, sync::Arc};
+    use std::{
+        collections::BTreeMap,
+        future::{pending, ready},
+        marker::PhantomData,
+        num::NonZeroU64,
+        sync::Arc,
+        time::Duration,
+    };
 
     use alloy::primitives::{Address, U256};
-    use committable::Committable;
+    use axum::{
+        Json, Router,
+        extract::Path,
+        http::{HeaderMap, Uri},
+        response::Redirect,
+        routing::get,
+    };
+    use committable::{Commitment, Committable};
+    use espresso_api::error::AvailabilityError;
     use espresso_types::{
-        BLOCK_MERKLE_TREE_HEIGHT, BackoffParams, BlockMerkleTree, FEE_MERKLE_TREE_HEIGHT,
-        FeeAccount, FeeAmount, FeeMerkleTree, Leaf2, NodeState,
+        BLOCK_MERKLE_TREE_HEIGHT, BackoffParams, BlockMerkleTree, EpochCommittees,
+        FEE_MERKLE_TREE_HEIGHT, FeeAccount, FeeAmount, FeeMerkleTree, Leaf2, NodeState, PubKey,
+        TEST_UPGRADE,
         v0::traits::StateCatchup,
+        v0_3::Fetcher,
         v0_4::{REWARD_MERKLE_TREE_V2_HEIGHT, RewardMerkleTreeV2},
     };
+    use hotshot_example_types::storage_types::TestStorage;
+    use hotshot_metrics::NoMetrics;
     use hotshot_query_service::{
         QueryError,
-        availability::LeafQueryData,
+        availability::{LeafId, LeafQueryData},
         data_source::{
             Transaction, VersionedDataSource,
             storage::{
-                UpdateAvailabilityStorage, pruning::PrunedHeightStorage, sql::StorageConnectionType,
+                AvailabilityStorage, SerializableRetry, UpdateAvailabilityStorage,
+                pruning::{PrunedHeightDataSource, PrunedHeightStorage, StrippedHeight},
+                sql::StorageConnectionType,
             },
         },
+        fetching::provider::TrustedQueryServiceProvider,
         merklized_state::{MerklizedState, UpdateStateData},
         node::NodeDataSource,
+        serializable_retry,
+        types::HeightIndexed,
     };
-    use hotshot_types::{data::ViewNumber, simple_vote::Vote2Data};
+    use hotshot_types::{
+        PeerConfig, ValidatorConfig,
+        consensus_signature::{ConsensusPrivKey, ConsensusQc},
+        data::{
+            EpochNumber, ViewChangeEvidence2, ViewNumber, digest_form::HasDigestForm,
+            strip::StripSignatures,
+        },
+        epoch_membership::EpochMembershipCoordinator,
+        message::UpgradeLock,
+        simple_certificate::{
+            LatestTimeoutSignatures, QuorumCertificate2, TimeoutCertificate3, UpgradeCertificate,
+        },
+        simple_vote::{QuorumData2, UpgradeProposalData, VersionedVoteData, Vote2Data},
+        slh_dsa::{
+            CertificateParams, ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaPubKey,
+            SlhDsaQc,
+        },
+        stake_table::StakeTableEntry,
+        traits::signature_key::{SchemeId, SignatureKey},
+        vote::Certificate as _,
+    };
+    use http_client::{Client, StatusCode, Url, error::ClientErr};
+    use http_wire::{ServerError, respond};
     use jf_merkle_tree_compat::{
         AppendableMerkleTreeScheme, ForgetableMerkleTreeScheme, LookupResult, MerkleTreeScheme,
         ToTraversalPath, UniversalMerkleTreeScheme,
     };
-    use light_client::testing::{leaf_chain, leaf_chain_with_upgrade};
+    use light_client::{
+        client::{Client as _, QueryServiceClient},
+        state::LightClient,
+        storage::LightClientSqliteOptions,
+        testing::{TestClient, custom_leaf_chain, leaf_chain, leaf_chain_with_upgrade},
+    };
+    use test_utils::reserve_tcp_port;
+    use tokio::{
+        net::TcpListener,
+        spawn,
+        time::{sleep, timeout},
+    };
     use vbs::version::Version;
     use versions::{
         DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_REWARD_VERSION, EPOCH_VERSION, NEW_PROTOCOL_VERSION,
-        Upgrade,
+        SLH_DSA_VERSION, Upgrade,
     };
 
     use super::{
-        super::qs::{Config, SqlStorage, Transaction as SqlTransaction, Write, testing::TmpDb},
-        ArchiveStateGc, LEAF_CHAIN_RESPONSE_BYTES, LEAF_READ_WINDOW, SeqTypes,
+        super::qs::{
+            Config, SqlStorage, StripCfg, Transaction as SqlTransaction, Write, testing::TmpDb,
+        },
+        ArchiveStateGc, DataSource, LEAF_CHAIN_RESPONSE_BYTES, LEAF_READ_WINDOW, Options, SeqTypes,
+        SignatureStripper, SqlOptions,
         impl_testable_data_source::tmp_options,
         leaf_chain_within, query_as,
     };
     use crate::{
-        api::{RewardMerkleTreeDataSource, data_source::SequencerDataSource},
-        catchup::{CatchupStorage, SqlStateCatchup},
+        SequencerApiVersion,
+        api::{
+            self, ApiState, RewardMerkleTreeDataSource, StorageState,
+            data_source::{
+                Provider, SequencerDataSource,
+                testing::{TestableSequencerDataSource, TestableSqlDataSource},
+            },
+            light_client::test::store_leaves_and_state,
+            state::NodeApiStateImpl,
+            test_helpers::{TestNetwork, TestNetworkConfigBuilder},
+        },
+        catchup::{CatchupStorage, SqlStateCatchup, StatePeers},
+        testing::TestConfigBuilder,
     };
 
     async fn write_fee_state(storage: &SqlStorage, account: FeeAccount, balance: u64, height: u64) {
@@ -3522,6 +3790,17 @@ mod tests {
         stored: impl IntoIterator<Item = u64>,
         cert2s: &[u64],
     ) -> (TmpDb, SqlStorage, Vec<Leaf2>) {
+        let leaves = leaf_chain(0..=CHAIN_TOP, version).await;
+        store_leaf_chain(leaves, stored, cert2s).await
+    }
+
+    /// Storage holding `leaves`, which are indexed by height, at the `stored` heights and a cert2
+    /// for the leaf at each `cert2s` height.
+    async fn store_leaf_chain(
+        leaves: Vec<LeafQueryData<SeqTypes>>,
+        stored: impl IntoIterator<Item = u64>,
+        cert2s: &[u64],
+    ) -> (TmpDb, SqlStorage, Vec<Leaf2>) {
         let db = TmpDb::init().await;
         let storage = SqlStorage::connect(
             Config::try_from(&tmp_options(&db)).unwrap(),
@@ -3529,7 +3808,6 @@ mod tests {
         )
         .await
         .unwrap();
-        let leaves = leaf_chain(0..=CHAIN_TOP, version).await;
         let mut tx = storage.write().await.unwrap();
         for height in stored {
             tx.insert_leaf(&leaves[height as usize]).await.unwrap();
@@ -3594,6 +3872,453 @@ mod tests {
         assert_eq!(chain, [leaves[3].clone(), leaves[8].clone()]);
     }
 
+    /// The leaves of a chain are in digest form while the node still has their SLH-DSA signatures,
+    /// so a chain takes little room. That includes the requested and the final leaf.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_is_in_digest_form() {
+        let upgrade = Upgrade::trivial(SLH_DSA_VERSION);
+        let leaves = custom_leaf_chain(upgrade, 0..=CHAIN_TOP, |proposal| {
+            let height = proposal.block_header.height();
+            proposal.justify_qc.signatures = Some(slh_dsa_filler(height as u8));
+        })
+        .await;
+        let (_db, storage, leaves) = store_leaf_chain(leaves, 0..=CHAIN_TOP, &[8]).await;
+        assert!(size(&leaves[4]) > ConsensusParameterSet::SIGNATURE_LEN);
+
+        assert_eq!(storage.get_leaf(4).await.unwrap(), leaves[4]);
+
+        let digest_form = leaves[3..=8]
+            .iter()
+            .map(|leaf| leaf.clone().strip_signatures().0)
+            .collect::<Vec<_>>();
+        let fits = digest_form.iter().map(size).sum();
+        assert!(fits < ConsensusParameterSet::SIGNATURE_LEN);
+        let chain = leaf_chain_within(&storage, 3, fits).await.unwrap();
+        assert_eq!(chain, digest_form);
+        let chain = leaf_chain_within(&storage, 8, fits).await.unwrap();
+        assert_eq!(chain, digest_form[5..]);
+    }
+
+    #[test]
+    fn test_stripping_is_off_by_default() {
+        let mut opt = SqlOptions::default();
+        assert!(SignatureStripper::new(&opt).is_none());
+
+        opt.strip_signatures = true;
+        let stripper = SignatureStripper::new(&opt).unwrap();
+        assert_eq!(stripper.retained_epochs, 1);
+    }
+
+    /// The task asks peers for the leaf and the cert2 that end an epoch if they are missing, or if
+    /// the cert2 lacks its signatures or is for another leaf, and then strips the epoch. A
+    /// lightweight node does too, although its data source fetches no cert2s.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_signature_stripper_fetches_a_missing_epoch_end() {
+        let chain = custom_leaf_chain(Upgrade::trivial(SLH_DSA_VERSION), 0..=CHAIN_TOP, |leaf| {
+            leaf.justify_qc.signatures = Some(slh_dsa_filler(leaf.block_header.height() as u8));
+        })
+        .await;
+        let leaf = chain[5].clone();
+        let mut boundary = cert2_finalizing(&leaf);
+        boundary.signatures = Some(slh_dsa_filler(0));
+        let answer = boundary.clone();
+        let peer = Router::new()
+            .route("/availability/leaf/5", get(async || Json(leaf)))
+            .route("/availability/cert2/5", get(async || Json(answer)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        spawn(async move { axum::serve(listener, peer).await.unwrap() });
+        let peer = TrustedQueryServiceProvider::new(url.parse().unwrap());
+
+        let (digest_form, _) = boundary.clone().strip_signatures();
+        let mut other = cert2_finalizing(&chain[4]);
+        other.signatures = Some(slh_dsa_filler(1));
+        for (missing_leaf, stored_cert2) in [
+            (None, None),
+            (None, Some(digest_form)),
+            (None, Some(other)),
+            (Some(5), None),
+        ] {
+            let stored = (0..=CHAIN_TOP).filter(|height| Some(*height) != missing_leaf);
+            let (db, storage, leaves) = store_leaf_chain(chain.clone(), stored, &[7]).await;
+            if let Some(cert2) = stored_cert2 {
+                let mut tx = storage.write().await.unwrap();
+                tx.insert_cert2(5, cert2).await.unwrap();
+                Transaction::commit(tx).await.unwrap();
+            }
+            let provider = Provider::default().with_leaf_provider(peer.clone());
+            let mut opt = tmp_options(&db);
+            opt.lightweight = true;
+            let opt = Options::try_from(opt).unwrap();
+            let ds = DataSource::create(opt, provider, false).await.unwrap();
+            let stripper = SignatureStripper { retained_epochs: 0 };
+
+            // One run of the task is enough: it does not wait for its next round after the fetch.
+            let task = spawn(stripper.run(ds.clone(), peer.clone(), ready(Some(5))));
+            timeout(Duration::from_secs(60), async {
+                while ds.load_stripped_height().await.unwrap().is_none() {
+                    sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the epoch was not stripped");
+            task.abort();
+            let kept = storage.load_cert2(5).await.unwrap();
+            assert_eq!(kept.as_ref(), Some(&boundary));
+            let stripped = leaves[5].clone().strip_signatures().0;
+            assert_eq!(storage.get_leaf(5).await.unwrap(), stripped);
+            assert_eq!(storage.get_leaf(6).await.unwrap(), leaves[6]);
+        }
+    }
+
+    /// A light client gets everything it needs from a node that stripped the epochs, and checks the
+    /// signatures of the stake tables on the way. Epochs 1 and 2 sign with BLS, as after the
+    /// upgrade, and the next ones with SLH-DSA.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_light_client_reads_from_a_stripped_node() {
+        const EPOCH_HEIGHT: u64 = 10;
+        /// In epoch 5, which is not complete.
+        const TIP: usize = 44;
+        const STRIPPED: usize = 23;
+
+        let chain = TestClient::with_epoch_height(EPOCH_HEIGHT);
+        chain.sign_with_slh_dsa().await;
+        chain.register_network_info().await;
+        chain.serve_cert2s().await;
+        chain.set_upgrade(1, SLH_DSA_VERSION).await;
+        let (_db, url) = serve_stripped_chain(&chain, EPOCH_HEIGHT, TIP).await;
+        let genesis = chain.genesis().await;
+        let connect = async || {
+            let db = LightClientSqliteOptions::default().connect().await.unwrap();
+            let server = QueryServiceClient::new(url.clone());
+            LightClient::from_genesis(db, server, genesis.clone())
+        };
+
+        // From genesis on, only the cert2 of the last block of the epoch proves the leaf.
+        let client = connect().await;
+        let whole = chain.leaf(STRIPPED).await;
+        let leaf = client.fetch_leaf(LeafId::Number(STRIPPED)).await.unwrap();
+        assert_eq!(leaf.hash(), whole.hash());
+        assert_eq!(leaf.header(), whole.header());
+        assert!(leaf.leaf().has_digest_form());
+        assert!(!whole.leaf().has_digest_form());
+
+        // The same under a leaf that the client trusts, by number and by hash.
+        let client = connect().await;
+        client.fetch_leaf(LeafId::Number(TIP - 2)).await.unwrap();
+        for id in [LeafId::Number(STRIPPED), LeafId::Hash(whole.hash())] {
+            let leaf = client.fetch_leaf(id).await.unwrap();
+            assert_eq!(leaf.hash(), whole.hash());
+        }
+
+        // The leaves and headers of an epoch and across its end.
+        for (start, end) in [(21, 26), (28, 33)] {
+            let client = connect().await;
+            let leaves = client.fetch_leaves_in_range(start, end).await.unwrap();
+            for (height, leaf) in (start..end).zip(leaves) {
+                assert_eq!(leaf.hash(), chain.leaf(height).await.hash());
+            }
+        }
+
+        // The stake table of epoch 5 needs the root of epoch 3, and so on.
+        let client = connect().await;
+        client.quorum_for_epoch(EpochNumber::new(5)).await.unwrap();
+
+        // The server keeps one cert2 for each epoch. The others are gone, as if it never had them.
+        let client = connect().await;
+        assert!(client.fetch_certificate2(30).await.unwrap().is_some());
+        let err = client
+            .fetch_certificate2(STRIPPED as u64)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("deleted"), "{err:#}");
+    }
+
+    /// Serves `chain` up to `tip` from a node that deleted the signatures of the complete epochs.
+    async fn serve_stripped_chain(
+        chain: &TestClient,
+        epoch_height: u64,
+        tip: usize,
+    ) -> (TmpDb, Url) {
+        /// Shorter than the way from most leaves to the end of their epoch.
+        const RANGE_LIMIT: usize = 5;
+
+        let db = TmpDb::init().await;
+        let opt = Options::try_from(tmp_options(&db)).unwrap();
+        let ds = DataSource::create(opt, Provider::default(), false)
+            .await
+            .unwrap();
+        chain.leaf(tip).await;
+        let leaves = chain.get_leaves_in_range(0, tip + 1).await.unwrap();
+        store_leaves_and_state(&ds, &leaves, leaves.len() as u64).await;
+        let mut tx = ds.write().await.unwrap();
+        for height in 1..=tip as u64 {
+            let cert2 = chain.cert2(height).await.unwrap().unwrap();
+            tx.insert_cert2(height, cert2).await.unwrap();
+        }
+        Transaction::commit(tx).await.unwrap();
+        let cfg = StripCfg {
+            epoch_height,
+            retained_epochs: 0,
+        };
+        let unproven = ds.inner().strip_signatures::<SeqTypes>(&cfg).await.unwrap();
+        assert_eq!(unproven, None);
+
+        // Nothing on this node knows the events of the mock stake table, so `chain` serves them.
+        let events = chain.clone();
+        let stake_table = async move |headers: HeaderMap, Path(epoch): Path<u64>| {
+            let events = events.stake_table_events(EpochNumber::new(epoch)).await;
+            respond(&headers, Ok::<_, ServerError>(events.unwrap()))
+        };
+        let state = Arc::new(StorageState::new(ds, ApiState::new(pending())));
+        let node = NodeApiStateImpl::new(state)
+            .with_small_object_range_limit(RANGE_LIMIT.try_into().unwrap());
+        let router = espresso_api::create_router_v1(node)
+            .route("/light-client/stake-table/{epoch}", get(stake_table))
+            .fallback(async |uri: Uri| Redirect::temporary(&format!("/v1{uri}")));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (db, url.parse().unwrap())
+    }
+
+    /// A node that stripped an epoch still serves the leaves that catchup asks for near its end, over
+    /// HTTP and over request-response: the epoch root, the first transition block and the last block.
+    /// Each comes in digest form, as do the timeout and upgrade certificates on the way to the last
+    /// block, whose cert2 proves them.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_catchup_from_a_stripped_node() {
+        /// The last block of the first epoch, which the test network does not get to by itself.
+        const LAST: u64 = 10_000;
+        let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+        let db = TmpDb::init().await;
+        let config = TestNetworkConfigBuilder::<5, _, _>::with_num_nodes()
+            .api_config(DataSource::options(&db, api::Options::with_port(port)))
+            .network_config(TestConfigBuilder::default().build())
+            .build();
+        let network = TestNetwork::new(config, TEST_UPGRADE).await;
+        let cfg = Config::try_from(&tmp_options(&db)).unwrap();
+        let storage = SqlStorage::connect(cfg, StorageConnectionType::Query)
+            .await
+            .unwrap();
+
+        let leaves = slh_dsa_epoch_end(LAST).await;
+        let leaf_at = |height: u64| leaves.iter().find(|leaf| leaf.height() == height).unwrap();
+        let (coordinator, cert2) = slh_dsa_finality(leaf_at(LAST));
+        let mut earlier_cert2 = cert2_finalizing(leaf_at(LAST - 2));
+        earlier_cert2.signatures = Some(slh_dsa_filler(0));
+        serializable_retry!(storage, || async {
+            let mut tx = storage.write().await?;
+            tx.insert_leaf_range(&leaves).await?;
+            tx.insert_cert2(LAST - 2, earlier_cert2.clone()).await?;
+            tx.insert_cert2(LAST, cert2.clone()).await?;
+            Transaction::commit(tx).await
+        })
+        .await
+        .unwrap();
+        let cfg = StripCfg {
+            epoch_height: LAST,
+            retained_epochs: 0,
+        };
+        let unproven = storage.strip_signatures::<SeqTypes>(&cfg).await.unwrap();
+        assert_eq!(unproven, None);
+
+        let url: Url = format!("http://localhost:{port}").parse().unwrap();
+        let http = StatePeers::<SequencerApiVersion>::from_urls(
+            vec![url.clone()],
+            BackoffParams::default(),
+            Duration::from_secs(5),
+            &NoMetrics,
+        );
+        let providers: [&dyn StateCatchup; 2] =
+            [&http, &network.peers[0].request_response_protocol];
+        for provider in providers {
+            for height in [LAST - 5, LAST - 3, LAST] {
+                let fetch = provider.fetch_leaf(coordinator.clone(), height);
+                let leaf = timeout(Duration::from_secs(60), fetch).await;
+                let stripped = leaf_at(height).leaf().clone().strip_signatures().0;
+                assert_eq!(leaf.expect("no peer served the leaf").unwrap(), stripped);
+            }
+        }
+
+        let client = Client::<ClientErr, SequencerApiVersion>::new(url);
+        for module in ["availability/cert2/9998", "catchup/9998/cert2"] {
+            let cert2 = client.get::<espresso_types::Certificate2<SeqTypes>>(module);
+            assert_eq!(cert2.send().await.unwrap_err().status, StatusCode::GONE);
+        }
+        for module in ["availability/cert2/10000", "catchup/10000/cert2"] {
+            let kept = client.get::<espresso_types::Certificate2<SeqTypes>>(module);
+            assert_eq!(kept.send().await.unwrap(), cert2);
+        }
+    }
+
+    /// The leaves around the end of an epoch at height `last`, up to the first block of the next
+    /// one. Each has SLH-DSA certificates with filler signatures: a QC, and in one leaf each the
+    /// certificate of a timeout and of an upgrade.
+    async fn slh_dsa_epoch_end(last: u64) -> Vec<LeafQueryData<SeqTypes>> {
+        let upgrade = Upgrade::trivial(SLH_DSA_VERSION);
+        custom_leaf_chain(upgrade, last - 7..=last + 1, |proposal| {
+            let height = proposal.block_header.height();
+            let filler = slh_dsa_filler(height as u8);
+            proposal.view_change_evidence = (height == last - 2).then(|| timeout_evidence(&filler));
+            proposal.upgrade_certificate = (height == last - 1).then(|| {
+                let data = UpgradeProposalData {
+                    old_version: SLH_DSA_VERSION,
+                    new_version: SLH_DSA_VERSION,
+                    new_version_hash: vec![],
+                    old_version_last_view: ViewNumber::new(last + 10),
+                    new_version_first_view: ViewNumber::new(last + 11),
+                    decide_by: ViewNumber::new(last + 5),
+                };
+                let (commit, view) = (data.commit(), ViewNumber::new(height - 1));
+                UpgradeCertificate::new(data, commit, view, Some(filler.clone()), PhantomData)
+            });
+            proposal.justify_qc.signatures = Some(filler);
+        })
+        .await
+    }
+
+    /// A cert2 for `leaf`, the last block of the first epoch, and a coordinator with the SLH-DSA
+    /// stake table that signed it.
+    fn slh_dsa_finality(
+        leaf: &LeafQueryData<SeqTypes>,
+    ) -> (
+        EpochMembershipCoordinator<SeqTypes>,
+        espresso_types::Certificate2<SeqTypes>,
+    ) {
+        let secret = SlhDsaPrivKey::from_seed(&[9; 48]).unwrap();
+        let key = PubKey::SlhDsa(secret.public_key());
+        let bls =
+            ValidatorConfig::<SeqTypes>::generated_from_seed_indexed([0; 32], 0, U256::ONE, true);
+        let validator = PeerConfig {
+            stake_table_entry: key.stake_table_entry(U256::ONE),
+            ..bls.public_config()
+        };
+        let entries = [validator.stake_table_entry.clone()];
+        let members = vec![validator];
+        let committees = EpochCommittees::new(
+            members.clone(),
+            members,
+            None,
+            Fetcher::mock(),
+            leaf.height(),
+            EpochNumber::new(1),
+        )
+        .unwrap();
+        let coordinator = EpochMembershipCoordinator::new(
+            committees,
+            NonZeroU64::new(leaf.height()).unwrap(),
+            &TestStorage::default(),
+        );
+
+        let data = Vote2Data {
+            leaf_commit: leaf.leaf().commit(),
+            epoch: EpochNumber::new(1),
+            block_number: leaf.height(),
+        };
+        let view = leaf.leaf().view_number();
+        let lock = UpgradeLock::<SeqTypes>::new(Upgrade::trivial(NEW_PROTOCOL_VERSION));
+        let commit = VersionedVoteData::new_infallible(data.clone(), view, &lock).commit();
+        let private_key = ConsensusPrivKey::new(bls.private_key.bls().clone(), Some(secret));
+        let signature = PubKey::sign(&private_key, commit.as_ref(), SchemeId::SlhDsa).unwrap();
+        let params = PubKey::public_parameter(&entries, U256::ONE);
+        let signatures = PubKey::assemble(&params, &BTreeMap::from([(0, signature)])).unwrap();
+        let cert2 =
+            espresso_types::Certificate2::create_signed_certificate(commit, data, signatures, view);
+        (coordinator, cert2)
+    }
+
+    /// An SLH-DSA certificate of one signer, whose signature is `fill` over and over. Assembling
+    /// and storing a certificate does not check it.
+    fn slh_dsa_filler(fill: u8) -> ConsensusQc {
+        let key = [0; ConsensusParameterSet::PUBLIC_KEY_LEN];
+        let entries = [StakeTableEntry {
+            stake_key: SlhDsaPubKey::try_from(&key[..]).unwrap(),
+            stake_amount: U256::ONE,
+        }];
+        let params = CertificateParams {
+            entries: &entries,
+            threshold: U256::ONE,
+        };
+        let signature = vec![fill; ConsensusParameterSet::SIGNATURE_LEN];
+        let signatures = BTreeMap::from([(0, signature.try_into().unwrap())]);
+        ConsensusQc::SlhDsa(SlhDsaQc::assemble(&params, &signatures).unwrap())
+    }
+
+    /// A leaf range is limited in leaves, not in bytes, so it relies on the digest form: 500 leaves
+    /// with the certificates of a mainnet quorum are over a gigabyte whole. This reads a few such
+    /// leaves from a node that has their signatures.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_slh_dsa_leaf_range_size() {
+        const RANGE: usize = 500;
+        const MAX_BYTES: usize = 2_000_000;
+        const STORED: u64 = 3;
+        let certificate = mainnet_quorum_certificate();
+        for timeout in [false, true] {
+            let upgrade = Upgrade::trivial(SLH_DSA_VERSION);
+            let leaves = custom_leaf_chain(upgrade, 0..=STORED, |proposal| {
+                proposal.justify_qc.signatures = Some(certificate.clone());
+                proposal.view_change_evidence = timeout.then(|| timeout_evidence(&certificate));
+            })
+            .await;
+            let range_size = |leaves: &[LeafQueryData<SeqTypes>]| {
+                RANGE * serde_json::to_vec(leaves).unwrap().len() / leaves.len()
+            };
+            assert!(range_size(&leaves) > 100 * MAX_BYTES);
+
+            let (_db, storage, _) = store_leaf_chain(leaves, 0..=STORED, &[]).await;
+            let mut tx = storage.read().await.unwrap();
+            let served = tx.get_leaf_ranges(&[0..2, 2..STORED + 1]).await.unwrap();
+            assert_eq!(served.len() as u64, STORED + 1);
+            assert!(range_size(&served) < MAX_BYTES, "{}", range_size(&served));
+        }
+    }
+
+    /// A certificate of 66 signers out of 91, as a mainnet quorum has.
+    fn mainnet_quorum_certificate() -> ConsensusQc {
+        let key = [0; ConsensusParameterSet::PUBLIC_KEY_LEN];
+        let entries = vec![
+            StakeTableEntry {
+                stake_key: SlhDsaPubKey::try_from(&key[..]).unwrap(),
+                stake_amount: U256::ONE,
+            };
+            91
+        ];
+        let params = CertificateParams {
+            entries: &entries,
+            threshold: U256::from(66),
+        };
+        let signature = |signer: u8| {
+            let bytes = vec![signer; ConsensusParameterSet::SIGNATURE_LEN];
+            bytes.try_into().unwrap()
+        };
+        let signatures = (0..66).map(|i| (i, signature(i as u8))).collect();
+        ConsensusQc::SlhDsa(SlhDsaQc::assemble(&params, &signatures).unwrap())
+    }
+
+    /// The evidence of a timed out view, with the certificate of its lock.
+    fn timeout_evidence(certificate: &ConsensusQc) -> ViewChangeEvidence2<SeqTypes> {
+        let lock = QuorumData2 {
+            leaf_commit: Commitment::from_raw([1; 32]),
+            epoch: Some(EpochNumber::new(1)),
+            block_number: Some(1),
+        };
+        let (view, signatures) = (ViewNumber::new(1), Some(certificate.clone()));
+        let lock_cert = QuorumCertificate2::new(lock, lock.commit(), view, signatures, PhantomData);
+        ViewChangeEvidence2::Timeout3(TimeoutCertificate3 {
+            view_number: view,
+            epoch: EpochNumber::new(1),
+            latest: LatestTimeoutSignatures {
+                lock_cert: Some(lock_cert),
+                signatures: certificate.clone(),
+            },
+            earlier: vec![],
+        })
+    }
+
     /// The requested leaf and the final leaf are returned even when they alone do not fit.
     #[tokio::test]
     #[test_log::test]
@@ -3628,6 +4353,37 @@ mod tests {
         leaf_chain_within(&storage, 6, LEAF_CHAIN_RESPONSE_BYTES)
             .await
             .unwrap_err();
+    }
+
+    /// A certificate that is missing because it was stripped is told apart from one the node never
+    /// had. The boundary cert2, which is kept, is served and still ends a leaf chain.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_stripped_certificate_is_a_typed_error() {
+        let (_db, storage, leaves) =
+            leaf_chain_storage(NEW_PROTOCOL_VERSION, 0..=CHAIN_TOP, &[5]).await;
+        let stripped = StrippedHeight {
+            first_height: 2,
+            height: 8,
+            epoch_height: 5,
+        };
+        DataSource::set_stripped_height(&storage, stripped)
+            .await
+            .unwrap();
+        let is_stripped =
+            |err: anyhow::Error| matches!(err.downcast_ref(), Some(AvailabilityError::Stripped(_)));
+
+        // An older cert2 has BLS signatures, so this node lacks it but did not delete it.
+        assert_eq!(storage.load_cert2(1).await.unwrap(), None);
+        assert!(is_stripped(storage.load_cert2(3).await.unwrap_err()));
+        assert_eq!(storage.load_cert2(9).await.unwrap(), None);
+        let boundary = storage.load_cert2(5).await.unwrap().unwrap();
+        assert_eq!(boundary.data.leaf_commit, leaves[5].commit());
+
+        let within = |height| leaf_chain_within(&storage, height, LEAF_CHAIN_RESPONSE_BYTES);
+        assert_eq!(within(3).await.unwrap(), leaves[3..=5].to_vec());
+        assert!(is_stripped(within(7).await.unwrap_err()));
+        assert!(!is_stripped(within(9).await.unwrap_err()));
     }
 
     /// Without the requested leaf there is no chain to return.

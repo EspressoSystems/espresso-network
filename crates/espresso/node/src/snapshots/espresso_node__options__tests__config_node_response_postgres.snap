@@ -165,6 +165,8 @@ storage:
     archive: false
     archive_state_min_retention: 500000
     archive_full_state: false
+    strip_signatures: false
+    strip_signatures_retained_epochs: 1
     lightweight: false
     disable_proactive_fetching: false
     fetch_rate_limit: ~
@@ -215,6 +217,7 @@ modules:
     light_client_db:
       num_connections: 5
       num_leaves: 100
+      max_leaf_bytes: 100000000
       lc_path: ~
   submit: false
   status: false

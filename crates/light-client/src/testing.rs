@@ -16,8 +16,10 @@ use espresso_types::{
     BLOCK_MERKLE_TREE_HEIGHT, BlockMerkleTree, Certificate2, EpochVersion, Header, Leaf2,
     NamespaceId, NodeState, NsProof, Payload, PrivKey, PubKey, RegisteredValidatorMap, SeqTypes,
     StakeTableHash, StakeTableState, Transaction,
-    v0_3::{AuthenticatedValidator, RegisteredValidator, StakeTableEvent},
+    testing::{slh_dsa_key_bytes, slh_dsa_key_update},
+    v0_3::{AuthenticatedValidator, RegisteredValidator, StakeTableEvent, consensus_scheme},
 };
+use futures::{FutureExt, future::BoxFuture};
 use hotshot_contract_adapter::sol_types::StakeTableV4::{
     Delegated, P2pAddrUpdated, ValidatorRegistered, X25519KeyUpdated,
 };
@@ -27,6 +29,7 @@ use hotshot_query_service_types::{
 };
 use hotshot_types::{
     addr::NetAddr,
+    consensus_signature::ConsensusQc,
     data::{
         EpochNumber, QuorumProposal2, QuorumProposalWrapper, VidCommitment, VidCommon, ViewNumber,
         vid_commitment,
@@ -37,12 +40,13 @@ use hotshot_types::{
     simple_vote::{
         NextEpochQuorumData2, QuorumData2, UpgradeProposalData, VersionedVoteData, Vote2Data,
     },
+    slh_dsa::{CertificateParams, SlhDsaPrivKey, SlhDsaQc},
     stake_table::{StakeTableEntry, supermajority_threshold},
     traits::{
         block_contents::{BlockPayload as _, EncodeBytes},
         signature_key::{SchemeId, SignatureKey, StateSignatureKey},
     },
-    utils::{epoch_from_block_number, is_epoch_transition, is_ge_epoch_root},
+    utils::{epoch_from_block_number, is_epoch_transition, is_ge_epoch_root, root_block_in_epoch},
     vid::avidm::init_avidm_param,
     vote::Certificate as _,
     x25519,
@@ -142,8 +146,11 @@ pub async fn custom_leaf_chain_with_upgrades(
     custom_leaf_chain(Upgrade::new(base, old_version), range, |proposal| {
         let height = proposal.block_header.height();
         if let Some(step) = steps.iter().rfind(|step| step.height <= height) {
+            let block_merkle_tree_root = proposal.block_header.block_merkle_tree_root();
             proposal.block_header = step.header.clone();
             *proposal.block_header.height_mut() = height;
+            *proposal.block_header.block_merkle_tree_root_mut() = block_merkle_tree_root;
+            bind_header_to_parent(&mut proposal.block_header, &proposal.justify_qc);
         }
         proposal.upgrade_certificate = steps
             .iter()
@@ -229,6 +236,10 @@ pub async fn custom_leaf_chain(
             .proposal
             .block_header
             .block_merkle_tree_root_mut() = block_merkle_tree.commitment();
+        bind_header_to_parent(
+            &mut quorum_proposal.proposal.block_header,
+            &quorum_proposal.proposal.justify_qc,
+        );
         quorum_proposal.proposal.view_number = ViewNumber::new(height);
         map(&mut quorum_proposal.proposal);
         let leaf = Leaf2::from_quorum_proposal(&quorum_proposal);
@@ -250,6 +261,13 @@ pub async fn custom_leaf_chain(
     }
 
     leaves
+}
+
+/// Name the leaf `justify_qc` certifies as the parent, in a header of a version that has the field.
+fn bind_header_to_parent(header: &mut Header, justify_qc: &QuorumCertificate2<SeqTypes>) {
+    if let Some(parent_leaf) = header.parent_leaf_commitment_mut() {
+        *parent_leaf = justify_qc.data.leaf_commit;
+    }
 }
 
 /// Construct a valid leaf chain during which the epoch advances.
@@ -283,6 +301,23 @@ pub async fn custom_epoch_change_leaf_chain(
         }
     })
     .await
+}
+
+/// SLH-DSA signatures by a new key, over a message no certificate is for.
+///
+/// Unlike no signatures, they give a certificate a digest form.
+pub fn slh_dsa_signatures() -> ConsensusQc {
+    let key = SlhDsaPrivKey::generate().unwrap();
+    let entries = [StakeTableEntry {
+        stake_key: key.public_key(),
+        stake_amount: U256::ONE,
+    }];
+    let params = CertificateParams {
+        entries: &entries,
+        threshold: U256::ONE,
+    };
+    let signatures = BTreeMap::from([(0, key.sign(b"any message").unwrap())]);
+    ConsensusQc::SlhDsa(SlhDsaQc::assemble(&params, &signatures).unwrap())
 }
 
 /// The epoch height for the chains [`custom_leaf_chain`] builds.
@@ -448,7 +483,7 @@ impl Default for TestClient {
     }
 }
 
-#[derive(Debug, Derivative)]
+#[derive(Clone, Debug, Derivative)]
 #[derivative(Default)]
 struct InnerTestClient {
     leaves: Vec<LeafQueryData<SeqTypes>>,
@@ -479,18 +514,25 @@ struct InnerTestClient {
     cert2s: HashMap<usize, Certificate2<SeqTypes>>,
     /// If set, fail leaf proof requests whose `finalized` hint exceeds this distance.
     max_finalized_hint_distance: Option<u64>,
+    /// If set, prove every leaf by signatures, whatever leaf the client trusts.
+    ignore_finalized_hints: bool,
     /// If set, fail leaf ranges requests, like a server that predates the endpoint.
     fail_leaf_ranges: bool,
     /// If set, fail payload proof ranges requests, like a server that predates the endpoint.
     fail_payload_proof_ranges: bool,
     /// If set, fail header proofs, like a server that pruned the root's merklized state.
     fail_header_proofs: bool,
+    /// How many header proofs were asked for.
+    header_proof_requests: usize,
     /// Epochs whose registrations are served in reverse order, as a malicious server can
     /// without changing the stake table hash.
     reordered_registrations: HashSet<u64>,
     /// Whether validators register a network key and address, as selection asks for from
     /// `NEW_PROTOCOL_VERSION` on.
     network_info: bool,
+    /// Whether validators register an SLH-DSA key too, and sign with it in each epoch whose stake
+    /// table is selected at 0.8.
+    slh_dsa: bool,
     /// Whether `cert2` serves the `Certificate2`s in `cert2s`, rather than reporting none.
     serve_cert2s: bool,
 }
@@ -501,6 +543,15 @@ impl InnerTestClient {
             Some((h, target)) if height >= h => target,
             _ => DRB_AND_HEADER_UPGRADE_VERSION,
         }
+    }
+
+    /// The scheme that `epoch` signs with, which the version of its snapshot root decides.
+    fn scheme_for_epoch(&self, epoch: EpochNumber, epoch_height: u64) -> SchemeId {
+        if !self.slh_dsa || *epoch < self.first_epoch_with_dynamic_stake_table {
+            return SchemeId::Bls;
+        }
+        let root = root_block_in_epoch(*epoch - 2, epoch_height);
+        consensus_scheme(self.version_at(root))
     }
 
     fn quorum_for_epoch(&mut self, epoch: u64) -> &[(PrivKey, AuthenticatedValidator<BLSPubKey>)] {
@@ -518,6 +569,11 @@ impl InnerTestClient {
                 Default::default(),
                 self.quorum.len() as u64,
             );
+            let slh_dsa_key = self
+                .slh_dsa
+                .then(|| SlhDsaPrivKey::from_seed(&[self.quorum.len() as u8; 48]).unwrap());
+            let slh_dsa_pub_key = slh_dsa_key.as_ref().map(slh_dsa_key_bytes);
+            let priv_key = PrivKey::new(priv_key.bls().clone(), slh_dsa_key);
             let stake = U256::from(self.quorum.len() + 1) * U256::from(1_000_000_000u128);
             // Accounts increase in registration order, so the committee is listed alike
             // before and from `CANONICAL_STAKE_TABLE_ORDER_VERSION` on.
@@ -538,7 +594,7 @@ impl InnerTestClient {
                 p2p_addr: self
                     .network_info
                     .then(|| "127.0.0.1:9000".parse::<NetAddr>().unwrap()),
-                slh_dsa_key: None,
+                slh_dsa_key: slh_dsa_pub_key,
             }
             .try_into()
             .expect("authenticated validator");
@@ -548,17 +604,32 @@ impl InnerTestClient {
         &self.quorum[..quorum_size]
     }
 
+    /// The event that registers the SLH-DSA key of `validator`, if it has one.
+    fn slh_dsa_registration(
+        &self,
+        validator: &AuthenticatedValidator<BLSPubKey>,
+    ) -> Option<StakeTableEvent> {
+        let (key, _) = self
+            .quorum
+            .iter()
+            .find(|(_, member)| member.account == validator.account)?;
+        let update = slh_dsa_key_update(validator.account, key.slh_dsa()?);
+        Some(StakeTableEvent::SlhDsaKeyUpdate(update))
+    }
+
     fn stake_table_hash(&mut self, epoch: u64) -> StakeTableHash {
         let quorum = self.quorum_for_epoch(epoch);
         let mut validators = RegisteredValidatorMap::default();
         let mut used_bls_keys = HashSet::default();
         let mut used_schnorr_keys = HashSet::default();
         let mut used_x25519_keys = HashSet::default();
+        let mut used_slh_dsa_keys = HashSet::default();
         for (_, validator) in quorum {
             validators.insert(validator.account, validator.clone().into());
             used_bls_keys.insert(validator.stake_table_key.unwrap());
             used_schnorr_keys.insert(validator.state_ver_key().clone());
             used_x25519_keys.extend(validator.x25519_key);
+            used_slh_dsa_keys.extend(validator.slh_dsa_key);
         }
 
         let state = StakeTableState::new(
@@ -567,7 +638,7 @@ impl InnerTestClient {
             used_bls_keys,
             used_schnorr_keys,
             used_x25519_keys,
-            Default::default(),
+            used_slh_dsa_keys,
         );
         state.commit()
     }
@@ -582,21 +653,6 @@ impl InnerTestClient {
             let epoch = EpochNumber::new(epoch_from_block_number(i as u64, epoch_height));
             let view_offset = self.view_gaps.iter().filter(|&&g| g < i).count() as u64;
             let view_number = ViewNumber::new(i as u64 + view_offset);
-
-            let (quorum, stake_table): (Vec<_>, Vec<_>) =
-                self.quorum_for_epoch(*epoch).iter().cloned().unzip();
-
-            let mut stake_entries = vec![];
-            let mut total_stake = U256::ZERO;
-            for validator in &stake_table {
-                stake_entries.push(StakeTableEntry {
-                    stake_key: validator.stake_table_key.unwrap().into(),
-                    stake_amount: validator.stake,
-                });
-                total_stake += validator.stake;
-            }
-
-            let pp = PubKey::public_parameter(&stake_entries, supermajority_threshold(total_stake));
 
             let upgrade = Upgrade::trivial(self.version_at(i as u64));
             let node_state = NodeState::mock_v3().with_genesis_version(upgrade.base);
@@ -624,7 +680,7 @@ impl InnerTestClient {
             let payload_comm = vid_commitment(
                 &payload.encode(),
                 &ns_table.encode(),
-                quorum.len(),
+                self.quorum_for_epoch(*epoch).len(),
                 upgrade.base,
             );
 
@@ -634,6 +690,7 @@ impl InnerTestClient {
                 .clone();
             *block_header.height_mut() = i as u64;
             *block_header.block_merkle_tree_root_mut() = mt.commitment();
+            bind_header_to_parent(&mut block_header, &justify_qc);
             *block_header.payload_commitment_mut() = payload_comm;
             *block_header.ns_table_mut() = ns_table;
             if *epoch + 1 >= self.first_epoch_with_dynamic_stake_table
@@ -714,29 +771,7 @@ impl InnerTestClient {
                 },
             };
             let leaf = Leaf2::from_quorum_proposal(&quorum_proposal);
-            let quorum_data = QuorumData2 {
-                leaf_commit: leaf.commit(),
-                epoch: Some(epoch),
-                block_number: Some(i as u64),
-            };
-            let quorum_data_comm = VersionedVoteData::new_infallible(
-                quorum_data,
-                view_number,
-                &UpgradeLock::<SeqTypes>::new(upgrade),
-            )
-            .commit();
-            let signatures = quorum
-                .iter()
-                .map(|key| PubKey::sign(key, quorum_data_comm.as_ref(), SchemeId::Bls).unwrap())
-                .enumerate()
-                .collect::<BTreeMap<_, _>>();
-            let assembled = PubKey::assemble(&pp, &signatures).unwrap();
-            let qc = QuorumCertificate2::create_signed_certificate(
-                quorum_data_comm,
-                quorum_data,
-                assembled,
-                view_number,
-            );
+            let qc = self.sign_leaf(&leaf, epoch, epoch_height);
 
             // New-protocol finality uses a `Certificate2` over `Vote2Data` instead of a
             // HotStuff2 2-chain.
@@ -746,7 +781,7 @@ impl InnerTestClient {
                     epoch,
                     block_number: i as u64,
                 };
-                let cert2 = self.sign_cert2(vote2_data, view_number);
+                let cert2 = self.sign_cert2(vote2_data, view_number, epoch_height);
                 self.cert2s.insert(i, cert2);
             }
 
@@ -762,39 +797,67 @@ impl InnerTestClient {
         self.leaves[height].clone()
     }
 
+    /// The QC over `leaf`, signed by the whole quorum of `epoch`.
+    fn sign_leaf(
+        &mut self,
+        leaf: &Leaf2,
+        epoch: EpochNumber,
+        epoch_height: u64,
+    ) -> QuorumCertificate2<SeqTypes> {
+        let upgrade = Upgrade::trivial(self.version_at(leaf.height()));
+        let quorum_data = QuorumData2 {
+            leaf_commit: leaf.commit(),
+            epoch: Some(epoch),
+            block_number: Some(leaf.height()),
+        };
+        let quorum_data_comm = VersionedVoteData::new_infallible(
+            quorum_data,
+            leaf.view_number(),
+            &UpgradeLock::<SeqTypes>::new(upgrade),
+        )
+        .commit();
+        let assembled = self.signatures(epoch, epoch_height, quorum_data_comm.as_ref());
+        QuorumCertificate2::create_signed_certificate(
+            quorum_data_comm,
+            quorum_data,
+            assembled,
+            leaf.view_number(),
+        )
+    }
+
     /// A `Certificate2` over `data`, signed by the whole quorum of `data.epoch`.
     fn sign_cert2(
         &mut self,
         data: Vote2Data<SeqTypes>,
         view_number: ViewNumber,
+        epoch_height: u64,
     ) -> Certificate2<SeqTypes> {
         let upgrade = Upgrade::trivial(self.version_at(data.block_number));
-        let (keys, validators): (Vec<_>, Vec<_>) =
-            self.quorum_for_epoch(*data.epoch).iter().cloned().unzip();
-        let mut entries = vec![];
-        let mut total_stake = U256::ZERO;
-        for validator in &validators {
-            entries.push(StakeTableEntry {
-                stake_key: validator.stake_table_key.unwrap().into(),
-                stake_amount: validator.stake,
-            });
-            total_stake += validator.stake;
-        }
-        let pp = PubKey::public_parameter(&entries, supermajority_threshold(total_stake));
-
         let data_comm = VersionedVoteData::new_infallible(
             data.clone(),
             view_number,
             &UpgradeLock::<SeqTypes>::new(upgrade),
         )
         .commit();
-        let sigs = keys
-            .iter()
-            .map(|key| PubKey::sign(key, data_comm.as_ref(), SchemeId::Bls).unwrap())
-            .enumerate()
-            .collect::<BTreeMap<_, _>>();
-        let signature = PubKey::assemble(&pp, &sigs).unwrap();
+        let signature = self.signatures(data.epoch, epoch_height, data_comm.as_ref());
         Certificate2::<SeqTypes>::create_signed_certificate(data_comm, data, signature, view_number)
+    }
+
+    /// The signatures of the whole quorum of `epoch` on `message`.
+    fn signatures(&mut self, epoch: EpochNumber, epoch_height: u64, message: &[u8]) -> ConsensusQc {
+        let scheme = self.scheme_for_epoch(epoch, epoch_height);
+        let mut entries = vec![];
+        let mut signatures = BTreeMap::new();
+        for (i, (key, validator)) in self.quorum_for_epoch(*epoch).iter().enumerate() {
+            entries.push(StakeTableEntry {
+                stake_key: PubKey::from_private_for(key, scheme).unwrap(),
+                stake_amount: validator.stake,
+            });
+            signatures.insert(i, PubKey::sign(key, message, scheme).unwrap());
+        }
+        let total_stake = entries.iter().map(|entry| entry.stake_amount).sum();
+        let pp = PubKey::public_parameter(&entries, supermajority_threshold(total_stake));
+        PubKey::assemble(&pp, &signatures).unwrap()
     }
 
     fn leaf_height(&self, req: LeafRequest) -> Result<usize> {
@@ -818,6 +881,13 @@ impl InnerTestClient {
         }
     }
 
+    /// Prove the header at `height` under the leaf at `root`. Both leaves must exist.
+    fn header_proof(&self, root: usize, height: usize) -> HeaderProof {
+        let path = self.merkle_trees[root].lookup(height as u64);
+        let header = self.leaves[height].header().clone();
+        HeaderProof::new(header, path.expect_ok().unwrap().1)
+    }
+
     fn vid_common(&mut self, height: u64, epoch_height: u64) -> VidCommon {
         let epoch = epoch_from_block_number(height, epoch_height);
         let quorum = self.quorum_for_epoch(epoch);
@@ -830,6 +900,14 @@ impl TestClient {
         Self {
             inner: Default::default(),
             epoch_height,
+        }
+    }
+
+    /// Another server with the same chain so far, which can be told to behave differently.
+    pub async fn fork(&self) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(self.inner.lock().await.clone())),
+            epoch_height: self.epoch_height,
         }
     }
 
@@ -966,6 +1044,12 @@ impl TestClient {
         inner.max_finalized_hint_distance = Some(max_distance);
     }
 
+    /// Prove every leaf by signatures, like a malicious server that has old keys but cannot connect
+    /// its leaves to the one the client trusts.
+    pub async fn ignore_finalized_hints(&self) {
+        self.inner.lock().await.ignore_finalized_hints = true;
+    }
+
     /// Fail leaf ranges requests, like a server that predates the endpoint.
     pub async fn fail_leaf_ranges(&self) {
         let mut inner = self.inner.lock().await;
@@ -984,6 +1068,62 @@ impl TestClient {
         inner.fail_header_proofs = true;
     }
 
+    /// How many header proofs this server was asked for.
+    pub async fn header_proof_requests(&self) -> usize {
+        self.inner.lock().await.header_proof_requests
+    }
+
+    /// Replace the header at `height`, and sign it and the leaves above it through `last` again.
+    ///
+    /// The headers above `height` stay the same. Before 0.8 nothing in them tells the two chains
+    /// apart, except the block Merkle root.
+    pub async fn forge_header(&self, height: usize, last: usize) {
+        self.forge(height, last, |proposal| {
+            *proposal.block_header.l1_head_mut() += 1;
+        })
+        .await;
+    }
+
+    /// Like [`forge_header`](Self::forge_header), but replace a field of the leaf that its header does
+    /// not have.
+    pub async fn forge_leaf(&self, height: usize, last: usize) {
+        self.forge(height, last, |proposal| {
+            proposal.next_drb_result = Some([1; 32]);
+        })
+        .await;
+    }
+
+    async fn forge(
+        &self,
+        height: usize,
+        last: usize,
+        change: impl Fn(&mut QuorumProposal2<SeqTypes>),
+    ) {
+        let mut inner = self.inner.lock().await;
+        inner.leaf(last, self.epoch_height, None).await;
+        for i in height..=last {
+            let leaf = inner.leaves[i].leaf();
+            let epoch = EpochNumber::new(epoch_from_block_number(i as u64, self.epoch_height));
+            let mut proposal = QuorumProposal2 {
+                epoch: Some(epoch),
+                block_header: leaf.block_header().clone(),
+                view_number: leaf.view_number(),
+                justify_qc: inner.leaves[i - 1].qc().clone(),
+                upgrade_certificate: None,
+                view_change_evidence: None,
+                next_drb_result: None,
+                next_epoch_justify_qc: None,
+                state_cert: None,
+            };
+            if i == height {
+                change(&mut proposal);
+            }
+            let leaf = Leaf2::from_quorum_proposal(&QuorumProposalWrapper { proposal });
+            let qc = inner.sign_leaf(&leaf, epoch, self.epoch_height);
+            inner.leaves[i] = LeafQueryData::new(leaf, qc).unwrap();
+        }
+    }
+
     /// Serve `Certificate2`s from `cert2`, like a server that stores them. Off by default.
     pub async fn serve_cert2s(&self) {
         self.inner.lock().await.serve_cert2s = true;
@@ -993,6 +1133,12 @@ impl TestClient {
     /// for a quorum.
     pub async fn register_network_info(&self) {
         self.inner.lock().await.network_info = true;
+    }
+
+    /// Have validators register an SLH-DSA key, and sign with it in each epoch whose stake table is
+    /// selected at 0.8. Call it before anything asks for a quorum.
+    pub async fn sign_with_slh_dsa(&self) {
+        self.inner.lock().await.slh_dsa = true;
     }
 
     /// Serve the registrations of `epoch` in reverse order.
@@ -1034,7 +1180,7 @@ impl TestClient {
             epoch,
             ..cert2.data
         };
-        let cert2 = inner.sign_cert2(data, cert2.view_number);
+        let cert2 = inner.sign_cert2(data, cert2.view_number, self.epoch_height);
         inner.cert2s.insert(height, cert2);
     }
 
@@ -1049,12 +1195,28 @@ impl TestClient {
             epoch: EpochNumber::new(epoch_from_block_number(height as u64, self.epoch_height)),
             block_number: height as u64,
         };
-        let cert2 = inner.sign_cert2(data, leaf.view_number());
+        let cert2 = inner.sign_cert2(data, leaf.view_number(), self.epoch_height);
         inner.cert2s.insert(height, cert2);
     }
 }
 
 impl Client for TestClient {
+    type Server = Self;
+
+    fn get_verified<'a, R, T, F, V>(
+        &'a self,
+        get: impl Fn(&'a Self) -> F + Send + 'a,
+        verify: impl Fn(R) -> V + Send + Sync + 'a,
+    ) -> BoxFuture<'a, Result<T>>
+    where
+        R: Send + 'a,
+        T: Send + 'a,
+        F: Future<Output = Result<R>> + Send + 'a,
+        V: Future<Output = Result<T>> + Send + 'a,
+    {
+        async move { verify(get(self).await?).await }.boxed()
+    }
+
     async fn block_height(&self) -> Result<u64> {
         let inner = self.inner.lock().await;
         Ok(inner
@@ -1097,17 +1259,34 @@ impl Client for TestClient {
 
         let mut proof = LeafProof::default();
         proof.push(leaf.clone());
+        // A client that looks up a leaf by hash may name a finalized leaf that is not above it.
+        let finalized = finalized
+            .map(|finalized| finalized as usize)
+            .filter(|&finalized| finalized > height && !inner.ignore_finalized_hints);
         if let Some(finalized) = finalized {
-            ensure!(
-                finalized > (height as u64),
-                "assumed finalized leaf must be after requested leaf"
-            );
-            if finalized <= (height as u64) + 2 {
+            let child = inner.leaf(height + 1, self.epoch_height, None).await;
+            if finalized == height + 1 {
+                return Ok(proof);
+            }
+            if child.header().parent_leaf_commitment().is_some() {
+                // As in production, a chain of leaves replaces a header proof that is not there.
+                if inner.fail_header_proofs {
+                    for next in height + 1..finalized {
+                        proof.push(inner.leaf(next, self.epoch_height, None).await);
+                    }
+                } else {
+                    let child = inner.header_proof(finalized, height + 1);
+                    proof.add_inclusion(child, leaf.qc().clone(), None);
+                }
+                return Ok(proof);
+            }
+            if finalized == height + 2 {
                 tracing::info!(
                     height,
                     finalized,
                     "path to finalized is shorter than path to QC-chain, using finalized"
                 );
+                proof.push(child);
                 return Ok(proof);
             }
         }
@@ -1143,6 +1322,7 @@ impl Client for TestClient {
 
     async fn header_proof(&self, root: u64, id: BlockId<SeqTypes>) -> Result<HeaderProof> {
         let mut inner = self.inner.lock().await;
+        inner.header_proof_requests += 1;
         ensure!(
             !inner.fail_header_proofs,
             "no merklized state at root {root}"
@@ -1173,15 +1353,8 @@ impl Client for TestClient {
 
         ensure!(height < root);
 
-        let mt = &inner.merkle_trees[root];
-        tracing::info!(height, root = %mt.commitment(), "get proof from Merkle tree");
-        let proof = mt.lookup(height as u64).expect_ok().unwrap().1;
-        let header = inner
-            .leaf(height, self.epoch_height, None)
-            .await
-            .header()
-            .clone();
-        Ok(HeaderProof::new(header, proof))
+        tracing::info!(height, root, "get proof from Merkle tree");
+        Ok(inner.header_proof(root, height))
     }
 
     async fn get_leaves_in_range(
@@ -1250,12 +1423,14 @@ impl Client for TestClient {
             }
             for validator in &validators {
                 register_validator_events(&mut events, validator);
+                events.extend(inner.slh_dsa_registration(validator));
             }
         } else if *epoch > inner.first_epoch_with_dynamic_stake_table {
             // For each subsequent epoch, just generate one event for the new validator which joined
             // in that epoch.
-            let (_, validator) = &inner.quorum_for_epoch(*epoch)[(*epoch as usize) - 1];
-            register_validator_events(&mut events, validator);
+            let (_, validator) = inner.quorum_for_epoch(*epoch)[(*epoch as usize) - 1].clone();
+            register_validator_events(&mut events, &validator);
+            events.extend(inner.slh_dsa_registration(&validator));
         }
         Ok(events)
     }

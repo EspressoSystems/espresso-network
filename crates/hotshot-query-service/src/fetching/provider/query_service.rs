@@ -494,7 +494,10 @@ mod test {
     use committable::Committable;
     use futures::{future::join, stream::StreamExt};
     use hotshot_example_types::node_types::TEST_VERSIONS;
-    use hotshot_types::data::{VidCommon, ViewNumber};
+    use hotshot_types::{
+        data::{VidCommon, ViewNumber},
+        traits::signature_key::SchemeId,
+    };
     use rstest_reuse::apply;
     use tokio::{task::JoinHandle, time::timeout};
 
@@ -509,7 +512,7 @@ mod test {
             storage::{
                 AvailabilityStorage, UpdateAvailabilityStorage,
                 fail_storage::{FailStorage, FailableAction},
-                pruning::{PrunedHeightStorage, PrunerCfg},
+                pruning::{PrunedHeightStorage, PrunerCfg, StrippedHeight},
             },
         },
         fetching::{
@@ -1506,6 +1509,42 @@ mod test {
         assert_eq!(leaves[0], fetch.try_resolve().ok().unwrap());
     }
 
+    /// Consensus storage deletes its copy of a decided leaf and its cert2 once they are appended, so
+    /// `append` must not report success for what it did not store.
+    #[apply(sql_dbs)]
+    async fn test_append_fails_unless_leaf_and_cert2_are_stored<Db: TestSqlDb>(
+        _db: PhantomData<Db>,
+    ) {
+        let db = Db::init().await;
+        let storage = FailStorage::from(db.storage().await.unwrap());
+        let data_source = FetchingDataSource::builder(storage, NoFetching)
+            .disable_proactive_fetching()
+            .disable_aggregator()
+            .with_min_retry_interval(Duration::from_millis(10))
+            .with_max_retry_interval(Duration::from_millis(100))
+            .with_retry_timeout(Duration::from_millis(500))
+            .build()
+            .await
+            .unwrap();
+        let leaf = v6_leaf(1).await;
+        let cert2 = cert2_for(&leaf);
+        let info = || BlockInfo::from(leaf.clone()).with_cert2(cert2.clone());
+
+        data_source.as_ref().fail_commits(FailableAction::Any).await;
+        data_source.append(info()).await.unwrap_err();
+        data_source.as_ref().pass().await;
+        {
+            let mut tx = data_source.read().await.unwrap();
+            assert_eq!(tx.load_cert2(1).await.unwrap(), None);
+        }
+
+        // Consensus storage still has them and sends them again.
+        data_source.append(info()).await.unwrap();
+        let mut tx = data_source.read().await.unwrap();
+        assert_eq!(tx.get_leaf(1.into()).await.unwrap(), leaf);
+        assert_eq!(tx.load_cert2(1).await.unwrap(), Some(cert2));
+    }
+
     #[apply(sql_dbs)]
     async fn test_fetch_storage_failure_on_begin<Db: TestSqlDb>(_db: PhantomData<Db>) {
         test_fetch_storage_failure_helper::<Db>(FailureType::Begin).await;
@@ -1958,6 +1997,169 @@ mod test {
             .load_pruned_height()
             .await
             .unwrap()
+    }
+
+    /// A node that fetches a leaf and a cert2 from a peer stores their signatures too.
+    #[apply(sql_dbs)]
+    async fn test_fetched_certificates_keep_their_signatures<Db: TestSqlDb>(_db: PhantomData<Db>) {
+        let mut peer = ChainNode::<MockDataSource>::signed(SchemeId::SlhDsa).await;
+        peer.push_empty(PEER_BLOCKS).await;
+        let (port, _server) = serve_availability(peer.data_source()).await;
+
+        let db = Db::init().await;
+        let node = data_source(&db, &trusted_provider(port)).await;
+        // Learn the block height without `append`, which would fetch the parents too.
+        let mut tx = node.write().await.unwrap();
+        tx.insert_leaf(&peer.chain().tip().leaf).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let block = &peer.chain().blocks()[3];
+        node.get_leaf(3).await.await;
+        node.get_cert2(3).await.await;
+
+        let mut tx = node.read().await.unwrap();
+        let leaf = tx.get_leaf(LeafId::Number(3)).await.unwrap();
+        assert_eq!(leaf.leaf(), block.leaf.leaf());
+        let cert2 = tx.load_cert2(3).await.unwrap();
+        assert_eq!(cert2, peer.chain().cert2(block));
+    }
+
+    /// A node that backfills from the range endpoints gets the digest form. It stores the leaves
+    /// under their hashes, and serves them without the signatures it never had.
+    #[apply(sql_dbs)]
+    async fn test_backfilled_ranges_are_in_digest_form<Db: TestSqlDb>(_db: PhantomData<Db>) {
+        let mut peer = ChainNode::<MockDataSource>::signed(SchemeId::SlhDsa).await;
+        peer.push_empty(PEER_BLOCKS).await;
+        let (port, _server) = serve_availability(peer.data_source()).await;
+        let provider = trusted_provider(port);
+        let expected = peer.chain().blocks()[1..5]
+            .iter()
+            .map(|block| block.leaf.clone().into_digest_form())
+            .collect::<Vec<_>>();
+
+        let range = LeafRangeRequest { start: 1, end: 5 };
+        let leaves = provider.fetch(range).await.unwrap();
+        assert_eq!(leaves, expected);
+        let ranges = LeafRangesRequest(vec![1..3, 3..5]);
+        let fetched: Vec<LeafQueryData<MockTypes>> = provider.fetch(ranges).await.unwrap();
+        assert_eq!(fetched, expected);
+
+        let db = Db::init().await;
+        let node = data_source(&db, &provider).await;
+        let mut tx = node.write().await.unwrap();
+        tx.insert_leaf_range(&leaves).await.unwrap();
+        tx.commit().await.unwrap();
+        for leaf in expected {
+            assert_eq!(node.get_leaf(leaf.hash()).await.await, leaf);
+        }
+    }
+
+    /// A node does not ask peers for a cert2 it has stripped, neither for a request nor to backfill
+    /// a leaf. It asks for the cert2 of the last block of an epoch, and for those further up.
+    #[apply(sql_dbs)]
+    async fn test_stripped_cert2s_are_not_fetched<Db: TestSqlDb>(_db: PhantomData<Db>)
+    where
+        for<'a> <Db::Storage as VersionedDataSource>::Transaction<'a>: SavePrunedHeight,
+    {
+        let stripped = StrippedHeight {
+            first_height: 1,
+            height: 4,
+            epoch_height: 2,
+        };
+        let (_db, peer, provider, node) = stripped_node::<Db>(SchemeId::SlhDsa, stripped).await;
+        for height in 1..=5 {
+            node.get_leaf(height).await.await;
+        }
+        let blocks = peer.chain().blocks();
+
+        let kept = [2, 4, 5];
+        for height in kept {
+            let cert2 = node.get_cert2(height).await.await;
+            assert_eq!(Some(cert2), peer.chain().cert2(&blocks[height as usize]));
+        }
+        for height in [1, 3] {
+            let fetch = node.get_cert2(height).await;
+            let cert2 = fetch.with_timeout(Duration::from_secs(1)).await;
+            assert_eq!(cert2, None);
+            let leaf = node.get_leaf(height as usize).await.await;
+            assert_eq!(
+                leaf,
+                blocks[height as usize].leaf.clone().into_digest_form()
+            );
+        }
+        let requests = provider.requests();
+        let requested = |height: &u64| {
+            let request = Certificate2Request { height: *height };
+            requests.contains(&format!("{request:?}"))
+        };
+        assert_eq!((1..=5).filter(requested).collect::<Vec<_>>(), kept);
+    }
+
+    /// Cert2s with BLS signatures are never stripped, so a node that has stripped the epochs after
+    /// them still fetches them, for a request and to backfill a leaf.
+    #[apply(sql_dbs)]
+    async fn test_bls_cert2s_are_fetched_below_the_stripped_height<Db: TestSqlDb>(
+        _db: PhantomData<Db>,
+    ) where
+        for<'a> <Db::Storage as VersionedDataSource>::Transaction<'a>: SavePrunedHeight,
+    {
+        let stripped = StrippedHeight {
+            first_height: 5,
+            height: 6,
+            epoch_height: 2,
+        };
+        let (_db, peer, _, node) = stripped_node::<Db>(SchemeId::Bls, stripped).await;
+        let blocks = peer.chain().blocks();
+        let fetch = node.get_cert2(1).await;
+        let cert2 = fetch.with_timeout(Duration::from_secs(30)).await;
+        assert_eq!(cert2, peer.chain().cert2(&blocks[1]));
+
+        for block in &blocks[2..=4] {
+            let height = block.height();
+            node.get_leaf(height as usize).await.await;
+            // Read from storage, as a request would start this fetch by itself.
+            let cert2 = timeout(Duration::from_secs(30), async {
+                loop {
+                    let mut tx = node.read().await.unwrap();
+                    if let Some(cert2) = tx.load_cert2(height).await.unwrap() {
+                        break cert2;
+                    }
+                    drop(tx);
+                    sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("cert2 {height} was not backfilled"));
+            assert_eq!(Some(cert2), peer.chain().cert2(block));
+        }
+    }
+
+    /// A node that has only the newest leaf and is `stripped`, with its database, the peer it
+    /// fetches from, and its provider.
+    async fn stripped_node<Db: TestSqlDb>(
+        scheme: SchemeId,
+        stripped: StrippedHeight,
+    ) -> (
+        Db,
+        ChainNode<MockDataSource>,
+        Provider,
+        FetchingDataSource<MockTypes, Db::Storage, Provider>,
+    )
+    where
+        for<'a> <Db::Storage as VersionedDataSource>::Transaction<'a>: SavePrunedHeight,
+    {
+        let mut peer = ChainNode::<MockDataSource>::signed(scheme).await;
+        peer.push_empty(PEER_BLOCKS).await;
+        let (port, _) = serve_availability(peer.data_source()).await;
+        let provider = Provider::new(trusted_provider(port));
+
+        let db = Db::init().await;
+        let node = data_source(&db, &provider).await;
+        let mut tx = node.write().await.unwrap();
+        tx.insert_leaf(&peer.chain().tip().leaf).await.unwrap();
+        tx.save_stripped_height(stripped).await.unwrap();
+        tx.commit().await.unwrap();
+        (db, peer, provider, node)
     }
 
     /// Test that fetching a leaf also backfills the leaf's cert2.

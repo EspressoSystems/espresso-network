@@ -116,6 +116,11 @@ pub enum ProposalValidationError {
         parent_height: u64,
         proposal_height: u64,
     },
+    #[error("Invalid parent leaf commitment: expected={expected}, proposal={proposal}")]
+    InvalidParentLeafCommitment {
+        expected: Commitment<Leaf2>,
+        proposal: Commitment<Leaf2>,
+    },
     #[error("Invalid Block Root Error: expected={expected_root:?}, proposal={proposal_root:?}")]
     InvalidBlockRoot {
         expected_root: BlockMerkleCommitment,
@@ -1352,6 +1357,7 @@ impl HotShotState<SeqTypes> for ValidatedState {
                     "header version {header_version} differs from consensus version {version}"
                 )));
             }
+            proposed_header.validate_parent_leaf_commitment(parent_leaf)?;
 
             // Preferably we would do all validation that does not require catchup first, but this
             // would require some refactoring of the header validation code that is out of scope for
@@ -1634,7 +1640,7 @@ mod test {
         UpgradeMode, UpgradeType, ViewBasedUpgrade,
         eth_signature_key::{BuilderSignature, EthKeyPair},
         mock::MockStateCatchup,
-        v0_1, v0_2, v0_3, v0_4, v0_5, v0_6, v0_7,
+        v0_1, v0_2, v0_3, v0_4, v0_5, v0_6, v0_7, v0_8,
     };
 
     impl Transaction {
@@ -1700,7 +1706,7 @@ mod test {
                     timestamp_millis,
                     ..parent.clone()
                 }),
-                Header::V8(parent) => Header::V8(v0_7::Header {
+                Header::V8(parent) => Header::V8(v0_8::Header {
                     height: parent.height + 1,
                     timestamp,
                     timestamp_millis,
@@ -1752,7 +1758,7 @@ mod test {
                     builder_signature: Some(sig),
                     ..header.clone()
                 }),
-                Header::V8(header) => Header::V8(v0_7::Header {
+                Header::V8(header) => Header::V8(v0_8::Header {
                     fee_info,
                     builder_signature: Some(sig),
                     ..header.clone()
@@ -1811,7 +1817,7 @@ mod test {
                     builder_signature,
                     ..parent.clone()
                 }),
-                Header::V8(parent) => Header::V8(v0_7::Header {
+                Header::V8(parent) => Header::V8(v0_8::Header {
                     fee_info,
                     builder_signature,
                     ..parent.clone()
@@ -2486,7 +2492,7 @@ mod test {
                 fee_info: FeeInfo::new(account, data),
                 ..header
             }),
-            Header::V8(header) => Header::V8(v0_7::Header {
+            Header::V8(header) => Header::V8(v0_8::Header {
                 builder_signature: Some(sig),
                 fee_info: FeeInfo::new(account, data),
                 ..header

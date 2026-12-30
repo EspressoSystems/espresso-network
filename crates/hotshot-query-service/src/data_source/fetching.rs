@@ -95,7 +95,7 @@ use super::{
         Aggregate, AggregatesStorage, AvailabilityStorage, ExplorerStorage,
         MerklizedStateHeightStorage, MerklizedStateStorage, NodeStorage, SerializableRetry,
         UpdateAggregatesStorage, UpdateAvailabilityStorage,
-        pruning::{PruneStorage, PrunedHeightDataSource, PrunedHeightStorage},
+        pruning::{PruneStorage, PrunedHeightDataSource, PrunedHeightStorage, StrippedHeight},
     },
 };
 use crate::{
@@ -661,6 +661,14 @@ where
         let mut tx = self.read().await?;
         tx.load_state_pruned_height().await
     }
+
+    async fn load_stripped_height(&self) -> anyhow::Result<Option<StrippedHeight>> {
+        serializable_retry!(self.fetcher.storage, || async {
+            let mut tx = self.read().await?;
+            tx.load_stripped_height().await
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -730,7 +738,7 @@ where
     where
         R: RangeBounds<usize> + Send + 'static,
     {
-        self.fetcher.clone().get_range(range)
+        in_digest_form(self.fetcher.clone().get_range(range))
     }
 
     async fn get_leaf_ranges(&self, ranges: Vec<Range<u64>>) -> Fetch<Vec<LeafQueryData<Types>>> {
@@ -741,7 +749,10 @@ where
                 // Storage and the passive fetch answer in request order, so ranges given out
                 // of order come back out of order without this.
                 objs.sort_by_key(|obj| obj.height());
-                objs
+                // A leaf from the passive fetch can hold its signatures.
+                objs.into_iter()
+                    .map(LeafQueryData::into_digest_form)
+                    .collect()
             })
     }
 
@@ -822,7 +833,7 @@ where
         start: Bound<usize>,
         end: usize,
     ) -> FetchStream<LeafQueryData<Types>> {
-        self.fetcher.clone().get_range_rev(start, end)
+        in_digest_form(self.fetcher.clone().get_range_rev(start, end))
     }
 
     async fn get_block_range_rev(
@@ -897,9 +908,14 @@ where
             .await?;
 
         // Save the new decided leaf.
+        //
+        // The caller deletes its own copy of the leaf and the cert2 once this returns `Ok`, and no
+        // peer is certain to have the cert2. So, unlike for the rest of the block, a failure to
+        // store them is an error.
         self.fetcher
-            .store(&(info.leaf.clone(), info.cert2.clone()))
-            .await;
+            .try_store(&(info.leaf.clone(), info.cert2.clone()))
+            .await
+            .context("storing leaf and cert2")?;
 
         // Trigger a fetch of the parent leaf, if we don't already have it.
         leaf::trigger_fetch_for_parent(&self.fetcher, &info.leaf);
@@ -2128,32 +2144,39 @@ where
         obj.notify(&self.notifiers).await;
     }
 
+    /// Store an object that was fetched.
+    ///
+    /// It is unfortunate if this fails, but the caller can still proceed by notifying with the
+    /// object, keeping it in memory. So the error is only logged.
     async fn store<T>(&self, obj: &T)
     where
         T: Storable<Types>,
     {
-        let try_store = || async {
+        if self.try_store(obj).await.is_err() {
+            tracing::warn!(obj = obj.debug_name(), "giving up on storing object");
+        }
+    }
+
+    /// Store an object, retrying a few times. The error is that of the last try.
+    async fn try_store<T>(&self, obj: &T) -> anyhow::Result<()>
+    where
+        T: Storable<Types>,
+    {
+        let try_once = || async {
             let mut tx = self.storage.write().await?;
             obj.clone().store(&mut tx, self.leaf_only).await?;
             tx.commit().await
         };
 
-        // Store the object in local storage, so we can avoid fetching it in the future.
         let mut backoff = self.backoff.build();
         loop {
-            let Err(err) = try_store().await else {
-                break;
+            let Err(err) = try_once().await else {
+                return Ok(());
             };
-            // It is unfortunate if this fails, but we can still proceed by notifying with the
-            // object that we fetched, keeping it in memory. Log the error, retry a few times, and
-            // eventually move on.
-            tracing::warn!(
-                obj = obj.debug_name(),
-                "failed to store fetched object: {err:#}"
-            );
+            tracing::warn!(obj = obj.debug_name(), "failed to store object: {err:#}");
 
             let Some(delay) = backoff.next() else {
-                break;
+                return Err(err);
             };
             tracing::info!(?delay, "retrying failed operation");
             sleep(delay).await;
@@ -2190,6 +2213,7 @@ where
 struct Heights {
     height: u64,
     pruned_height: Option<u64>,
+    stripped_height: Option<StrippedHeight>,
 }
 
 impl Heights {
@@ -2204,14 +2228,24 @@ impl Heights {
             .load_pruned_height()
             .await
             .context("loading pruned height")?;
+        let stripped_height = tx
+            .load_stripped_height()
+            .await
+            .context("loading stripped height")?;
         Ok(Self {
             height,
             pruned_height,
+            stripped_height,
         })
     }
 
     fn might_exist(self, h: u64) -> bool {
         h < self.height && self.pruned_height.is_none_or(|ph| h > ph)
+    }
+
+    /// [`might_exist`](Self::might_exist) for a cert2: this node does not ask for one it deleted.
+    fn cert2_might_exist(self, h: u64) -> bool {
+        self.might_exist(h) && !self.stripped_height.is_some_and(|s| s.is_cert2_stripped(h))
     }
 }
 
@@ -2705,6 +2739,18 @@ impl<Types: NodeType> Storable<Types> for Certificate2<Types> {
             .insert_cert2(self.data.block_number, self.clone())
             .await
     }
+}
+
+/// Each leaf with its SLH-DSA certificates in digest form.
+///
+/// Storage returns a range like this already. But a leaf that is not stored yet arrives from
+/// consensus or from a peer, and can hold its signatures.
+fn in_digest_form<Types: NodeType>(
+    leaves: FetchStream<LeafQueryData<Types>>,
+) -> FetchStream<LeafQueryData<Types>> {
+    leaves
+        .map(|leaf| leaf.map(LeafQueryData::into_digest_form))
+        .boxed()
 }
 
 /// Break a range into fixed-size chunks.
@@ -3529,6 +3575,7 @@ mod test {
                 timestamp_millis: i as u64 * 1_000,
                 random: 1,
                 version: TEST_VERSIONS.test.base,
+                parent_leaf_commitment: [0; 32], // arbitrary
             };
             if i > 0 {
                 let mut leaf = leaves[i - 1].clone();

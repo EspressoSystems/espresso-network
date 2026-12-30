@@ -70,7 +70,8 @@ pub trait UpdateDataSource<Types: NodeType>: UpdateAvailabilityData<Types> {
     ///
     /// For each decided leaf the query service stores a `BlockInfo` containing the leaf paired
     /// with a QC that certifies it (`LeafQueryData`), the block payload and VID data when
-    /// available, and, only on the **newest** leaf in the batch, the `cert2` that finalizes it.
+    /// available, and, on the **newest** leaf in the batch and the last block of an epoch, the
+    /// `cert2` that finalizes it.
     ///
     /// Leaves arrive newest first; the handler iterates in reverse so heights are appended
     /// ascending.
@@ -96,6 +97,7 @@ where
                 leaf_infos,
                 cert1,
                 cert2,
+                boundary_cert2s,
             } => {
                 let Some(first) = leaf_infos.first() else {
                     tracing::error!("new decide event contained no leaves");
@@ -122,7 +124,7 @@ where
                     .take(leaf_infos.len())
                     .collect::<Vec<_>>();
 
-                for (index, (info, qc)) in leaf_infos.iter().zip(certifying_qcs).enumerate().rev() {
+                for (info, qc) in leaf_infos.iter().zip(certifying_qcs).rev() {
                     let leaf = &info.leaf;
                     let height = leaf.block_header().block_number();
 
@@ -180,12 +182,15 @@ where
                         tracing::info!(height, "VID not available at decide");
                     }
 
+                    // The older leaves follow from the newest one's cert2. The event has one of
+                    // their own only for the last block of an epoch, which must be stored: it
+                    // proves the epoch, and peers may not have it either.
+                    let leaf_cert2 = cert2
+                        .iter()
+                        .chain(boundary_cert2s)
+                        .find(|cert2| cert2.data.leaf_commit == leaf_data.hash());
                     let mut info = BlockInfo::new(leaf_data, block_data, vid_common, vid_share);
-
-                    // `cert2` finalizes only the newest leaf; the older ones follow from it.
-                    if index == 0
-                        && let Some(cert2) = &cert2
-                    {
+                    if let Some(cert2) = leaf_cert2 {
                         info = info.with_cert2(cert2.clone());
                     }
 

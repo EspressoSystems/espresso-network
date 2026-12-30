@@ -13,7 +13,6 @@ use hotshot_types::{
     data::{BlockError, Leaf2, fake_commitment},
     traits::{
         BlockPayload,
-        block_contents::BlockHeader,
         node_implementation::NodeType,
         states::{InstanceState, StateDelta, TestableState, ValidatedState},
     },
@@ -27,7 +26,7 @@ pub const INVALID_BLOCK_NUMBER: u64 = 1 << 62;
 
 pub use crate::node_types::{TestTwoStakeTablesTypes, TestTypes};
 use crate::{
-    block_types::{TestBlockPayload, TestTransaction},
+    block_types::{TestBlockHeader, TestBlockPayload, TestTransaction},
     testable_delay::{DelayConfig, SupportedTraitTypesForAsyncDelay, TestableDelay},
 };
 
@@ -99,7 +98,7 @@ impl TestableDelay for TestValidatedState {
     }
 }
 
-impl<TYPES: NodeType> ValidatedState<TYPES> for TestValidatedState {
+impl<TYPES: NodeType<BlockHeader = TestBlockHeader>> ValidatedState<TYPES> for TestValidatedState {
     type Error = BlockError;
 
     type Instance = TestInstanceState;
@@ -109,16 +108,21 @@ impl<TYPES: NodeType> ValidatedState<TYPES> for TestValidatedState {
     async fn validate_and_apply_header(
         &self,
         instance: &Self::Instance,
-        _parent_leaf: &Leaf2<TYPES>,
-        proposed_header: &TYPES::BlockHeader,
+        parent_leaf: &Leaf2<TYPES>,
+        proposed_header: &TestBlockHeader,
         _payload_byte_len: Option<u32>,
         _version: Version,
         _view_number: u64,
     ) -> Result<(Self, Self::Delta), Self::Error> {
         Self::run_delay_settings_from_config(&instance.delay_config).await;
-        if proposed_header.block_number() == INVALID_BLOCK_NUMBER {
+        if proposed_header.block_number == INVALID_BLOCK_NUMBER {
             return Err(BlockError::InvalidBlockHeader(
                 "test header marked invalid".into(),
+            ));
+        }
+        if proposed_header.parent_leaf_commitment != <[u8; 32]>::from(parent_leaf.commit()) {
+            return Err(BlockError::InvalidBlockHeader(
+                "test header does not bind its parent leaf".into(),
             ));
         }
         Ok((
@@ -130,9 +134,9 @@ impl<TYPES: NodeType> ValidatedState<TYPES> for TestValidatedState {
         ))
     }
 
-    fn from_header(block_header: &TYPES::BlockHeader) -> Self {
+    fn from_header(block_header: &TestBlockHeader) -> Self {
         Self {
-            block_height: block_header.block_number(),
+            block_height: block_header.block_number,
             ..Default::default()
         }
     }
@@ -144,7 +148,9 @@ impl<TYPES: NodeType> ValidatedState<TYPES> for TestValidatedState {
     }
 }
 
-impl<TYPES: NodeType<BlockPayload = TestBlockPayload>> TestableState<TYPES> for TestValidatedState {
+impl<TYPES: NodeType<BlockHeader = TestBlockHeader, BlockPayload = TestBlockPayload>>
+    TestableState<TYPES> for TestValidatedState
+{
     fn create_random_transaction(
         _state: Option<&Self>,
         rng: &mut dyn rand::RngCore,

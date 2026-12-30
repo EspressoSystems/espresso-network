@@ -63,6 +63,7 @@ impl BackendOptions for qs::Db {
             connect: cfg.connect_options().clone(),
             num_connections: query.light_client_db.num_connections,
             num_leaves: query.light_client_db.num_leaves,
+            max_leaf_bytes: query.light_client_db.max_leaf_bytes,
         }))
     }
 

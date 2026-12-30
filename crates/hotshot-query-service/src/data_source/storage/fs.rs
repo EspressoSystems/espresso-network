@@ -581,7 +581,9 @@ where
     where
         R: RangeBounds<usize> + Send,
     {
-        Ok(range_iter(self.inner.leaf_storage.iter(), range).collect())
+        Ok(range_iter(self.inner.leaf_storage.iter(), range)
+            .map(|leaf| leaf.map(LeafQueryData::into_digest_form))
+            .collect())
     }
 
     // Ranges here are slices of an in-memory index, so reading them one at a time costs no more
@@ -596,7 +598,7 @@ where
                 self.inner.leaf_storage.iter(),
                 range.start as usize..range.end as usize,
             );
-            leaves.extend(found.flatten());
+            leaves.extend(found.flatten().map(LeafQueryData::into_digest_form));
         }
         Ok(leaves)
     }
@@ -999,6 +1001,7 @@ where
     }
 }
 
+/// This storage is an append-only log, so it neither prunes blocks nor strips signatures.
 impl<T: Revert> PrunedHeightStorage for Transaction<T> {}
 
 impl<Types> HasMetrics for FileSystemStorage<Types>

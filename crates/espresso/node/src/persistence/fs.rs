@@ -57,7 +57,7 @@ use super::{
 use crate::{
     RECENT_STAKE_TABLES_LIMIT, ViewNumber,
     persistence::{
-        migrate_network_config,
+        cert2s_by_leaf_view, migrate_network_config,
         persistence_metrics::PersistenceMetricsValue,
         storage_probe::{self, StorageProbe},
     },
@@ -511,72 +511,43 @@ impl Inner {
         // Generate a decide event for each leaf, to be processed by the event consumer. We make a
         // separate event for each leaf because it is possible we have non-consecutive leaves in our
         // storage, which would not be valid as a single decide with a single leaf chain.
-        let mut leaves = BTreeMap::new();
-        for (v, path) in view_files(self.decided_leaf2_path())? {
-            if v > view {
-                continue;
-            }
-
-            let bytes =
-                fs::read(&path).context(format!("reading decided leaf {}", path.display()))?;
-            let (mut leaf, cert) = self.parse_decided_leaf(&bytes)?;
-
-            // Include the VID share if available.
-            let vid_proposal = self.load_vid_share(v)?;
-            if vid_proposal.is_none() {
-                tracing::debug!(?v, "VID share not available at decide");
-            }
-            let vid_share = vid_proposal.as_ref().map(|proposal| proposal.data.clone());
-
-            // Move the state cert to the finalized dir if it exists.
-            let state_cert = self.store_finalized_state_cert(v)?;
-
-            // Fill in the full block payload using the DA proposals we had persisted.
-            if let Some(proposal) = self.load_da_proposal(v)? {
-                let payload = Payload::from_bytes(
-                    &proposal.data.encoded_transactions,
-                    &proposal.data.metadata,
-                );
-                leaf.fill_block_payload_unchecked(payload);
-            } else {
-                tracing::debug!(?v, "DA proposal not available at decide");
-            }
-
-            let info = LeafInfo {
-                leaf,
-                vid_share,
-                state_cert,
-                // Note: the following fields are not used in Decide event processing, and should be
-                // removed. For now, we just default them.
-                state: Default::default(),
-                delta: Default::default(),
-            };
-
-            leaves.insert(v, (info, cert));
-        }
+        let leaves = view_files(self.decided_leaf2_path())?
+            .filter(|(v, _)| *v <= view)
+            .collect::<BTreeMap<_, _>>();
 
         // The invariant is that the oldest existing leaf in the `anchor_leaf` table -- if there is
         // one -- was always included in the _previous_ decide event...but not removed from the
         // database, because we always persist the most recent anchor leaf.
-        if let Some((oldest_view, _)) = leaves.first_key_value() {
-            // The only exception is when the oldest leaf is the genesis leaf; then there was no
-            // previous decide event.
-            if *oldest_view > ViewNumber::genesis() {
-                leaves.pop_first();
-            }
-        }
+        //
+        // The only exception is when the oldest leaf is the genesis leaf; then there was no
+        // previous decide event.
+        //
+        // Garbage collection never deletes the leaf skipped here, so from the third decide on it is
+        // an old one, and the leaf of the previous decide event is delivered a second time. That
+        // costs a write, but the consumer is idempotent. Without the old leaf, the first leaf of a
+        // gap-fill decide at an older view would be the oldest, and be skipped without delivery.
+        let processed = leaves
+            .first_key_value()
+            .map(|(oldest_view, _)| *oldest_view)
+            .filter(|oldest_view| *oldest_view > ViewNumber::genesis());
 
         let mut intervals = vec![];
         let mut current_interval = None;
-        for (view, (leaf, cert)) in leaves {
+        for (view, path) in leaves {
+            // Loaded one at a time: after an outage the backlog can span the whole retention window.
+            let (leaf, cert) = self.load_decided_leaf(view, &path)?;
+            if processed == Some(view) {
+                continue;
+            }
             let height = leaf.leaf.block_header().block_number();
 
-            // cert2 is stored only for the directly finalized view; ancestors get `None`, which
-            // is what update() expects for indirectly decided leaves.
+            // cert2 is stored only for directly finalized leaves and the last block of an epoch;
+            // the others get `None`, which is what update() expects for them.
             let event = CoordinatorEvent::NewDecide {
                 leaf_infos: vec![leaf],
                 cert1: cert.qc().clone(),
                 cert2: self.load_cert2(view)?,
+                boundary_cert2s: vec![],
             };
             consumer.handle_event(&event).await?;
 
@@ -601,6 +572,47 @@ impl Inner {
         }
 
         Ok(intervals)
+    }
+
+    /// Everything stored for the decided leaf at `view`, whose leaf file is `path`. Its state cert,
+    /// if any, moves to the finalized dir.
+    fn load_decided_leaf(
+        &mut self,
+        view: ViewNumber,
+        path: &Path,
+    ) -> anyhow::Result<(LeafInfo<SeqTypes>, CertificatePair<SeqTypes>)> {
+        let bytes = fs::read(path).context(format!("reading decided leaf {}", path.display()))?;
+        let (mut leaf, cert) = self.parse_decided_leaf(&bytes)?;
+
+        // Include the VID share if available.
+        let vid_proposal = self.load_vid_share(view)?;
+        if vid_proposal.is_none() {
+            tracing::debug!(?view, "VID share not available at decide");
+        }
+        let vid_share = vid_proposal.as_ref().map(|proposal| proposal.data.clone());
+
+        // Move the state cert to the finalized dir if it exists.
+        let state_cert = self.store_finalized_state_cert(view)?;
+
+        // Fill in the full block payload using the DA proposals we had persisted.
+        if let Some(proposal) = self.load_da_proposal(view)? {
+            let payload =
+                Payload::from_bytes(&proposal.data.encoded_transactions, &proposal.data.metadata);
+            leaf.fill_block_payload_unchecked(payload);
+        } else {
+            tracing::debug!(?view, "DA proposal not available at decide");
+        }
+
+        let info = LeafInfo {
+            leaf,
+            vid_share,
+            state_cert,
+            // Note: the following fields are not used in Decide event processing, and should be
+            // removed. For now, we just default them.
+            state: Default::default(),
+            delta: Default::default(),
+        };
+        Ok((info, cert))
     }
 
     fn skip_decide_events(
@@ -807,27 +819,15 @@ impl SequencerPersistence for Persistence {
     async fn persist_decided_leaves(
         &self,
         leaf_chain: impl IntoIterator<Item = (&LeafInfo<SeqTypes>, CertificatePair<SeqTypes>)> + Send,
-        cert2: Option<&Certificate2<SeqTypes>>,
+        cert2s: Vec<&Certificate2<SeqTypes>>,
         _consumer: &(impl EventConsumer + 'static),
     ) -> anyhow::Result<()> {
         let leaf_chain: Vec<_> = leaf_chain.into_iter().collect();
         let mut inner = self.inner.write().await;
         // Written before the leaves and under the same lock as the decide replay, so the replay
-        // can never find the newest leaf on disk without its cert2. Keyed by that leaf's view,
-        // which a re-vote's cert2 is later than.
-        let newest = leaf_chain
-            .iter()
-            .map(|(info, _)| info.leaf.view_number())
-            .max();
-        if let Some(cert2) = cert2
-            && newest.is_none()
-        {
-            tracing::warn!(view = %cert2.view_number, "cert2 without a decided leaf; not stored");
-        }
-        if let Some(cert2) = cert2
-            && let Some(newest) = newest
-        {
-            inner.append_cert2(newest, cert2)?;
+        // can never find a leaf on disk without its cert2.
+        for (view, cert2) in cert2s_by_leaf_view(&leaf_chain, cert2s) {
+            inner.append_cert2(view, cert2)?;
         }
         let path = inner.decided_leaf2_path();
 
@@ -892,24 +892,25 @@ impl SequencerPersistence for Persistence {
         // Started before the lock acquisition: this pass holds the exclusive write lock, so the
         // metric must include the wait to reflect how long appends can block behind it.
         let now = Instant::now();
-        // On error, GC does not run over the failed range, so the leaves stay on disk and are
-        // retried; no data is lost.
         let mut inner = self.inner.write().await;
-        let intervals = if self.consensus_only {
-            inner.skip_decide_events(view)?
+        let generated = if self.consensus_only {
+            inner.skip_decide_events(view)
         } else {
-            inner.generate_decide_events(view, consumer).await?
+            inner.generate_decide_events(view, consumer).await
         };
         drop(inner);
 
-        // Highest view we generated an event for; unprocessed leaves stay on disk (the cursor).
-        let processed = intervals.iter().map(|i| *i.end()).max();
-
-        // Best-effort GC; runs again at the next decide.
-        let res = self.inner.write().await.collect_garbage(view, &intervals);
+        // Best-effort GC; runs again at the next decide. On error, no interval counts as processed,
+        // so the leaves stay on disk and are retried. Only what is past retention goes: a consumer
+        // that keeps failing would otherwise fill the disk.
+        let intervals = generated.as_deref().unwrap_or_default();
+        let res = self.inner.write().await.collect_garbage(view, intervals);
         if let Err(err) = res {
             tracing::warn!(?view, "GC failed: {err:#}");
         }
+
+        // Highest view we generated an event for; unprocessed leaves stay on disk (the cursor).
+        let processed = generated?.iter().map(|i| *i.end()).max();
         self.metrics
             .internal_process_decided_events_duration
             .add_point(now.elapsed().as_secs_f64());
@@ -2242,6 +2243,29 @@ mod test {
 
         fn options(storage: &Self::Storage) -> impl PersistenceOptions<Persistence = Self> {
             Options::new(storage.path().into())
+        }
+
+        async fn stored_views(&self) -> BTreeMap<&'static str, Vec<u64>> {
+            let inner = self.inner.read().await;
+            [
+                ("anchor_leaf2", inner.decided_leaf2_path()),
+                ("vid_share2", inner.vid2_dir_path()),
+                ("da_proposal2", inner.da2_dir_path()),
+                ("quorum_proposals2", inner.quorum_proposals2_dir_path()),
+                ("state_cert", inner.state_cert_dir_path()),
+                ("decided_cert2", inner.decided_cert2_dir_path()),
+            ]
+            .into_iter()
+            .map(|(table, dir)| {
+                let views = view_files(dir)
+                    .into_iter()
+                    .flatten()
+                    .map(|(view, _)| view.u64())
+                    .sorted()
+                    .collect();
+                (table, views)
+            })
+            .collect()
         }
     }
 
