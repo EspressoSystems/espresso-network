@@ -19,6 +19,7 @@
 use anyhow::Context;
 use hotshot_types::{
     data::{digest_form::HasDigestForm, strip::StripSignatures},
+    simple_certificate::Certificate2,
     slh_dsa::{SignaturesDigest, StrippedSignatures},
     traits::node_implementation::NodeType,
 };
@@ -54,12 +55,15 @@ impl Transaction<Write> {
         signatures: StrippedSignatures,
     ) -> anyhow::Result<()> {
         // One statement for each certificate, as its signatures can be megabytes and Postgres
-        // limits a message to 1 GB. The digest names the bytes, so a row that exists is the same.
+        // limits a message to 1 GB. The digest names the bytes, so a row that exists has the same
+        // ones unless it is damaged, and only then is it written again.
         for (digest, signatures) in signatures {
             query(
                 "INSERT INTO certificate_signatures (height, source, digest, signatures)
                  VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (height, source, digest) DO NOTHING",
+                 ON CONFLICT (height, source, digest) DO UPDATE
+                 SET signatures = excluded.signatures
+                 WHERE certificate_signatures.signatures <> excluded.signatures",
             )
             .bind(height as i64)
             .bind(source.table())
@@ -76,34 +80,56 @@ impl Transaction<Write> {
 impl<Mode: TransactionMode> Transaction<Mode> {
     /// `leaf`, as read from its row, with the signatures this node still has.
     ///
-    /// The QC stays in digest form, as its signatures are never stored.
+    /// The QC stays in digest form, as its signatures are never stored. If signatures are damaged,
+    /// the whole leaf stays in digest form, as most readers need only its hash.
     pub(super) async fn restore_leaf_signatures<Types: NodeType>(
         &mut self,
         leaf: LeafQueryData<Types>,
     ) -> QueryResult<LeafQueryData<Types>> {
         let height = leaf.height();
         let LeafQueryData { leaf, qc } = leaf;
-        let leaf = self
-            .restore_signatures(height, CertificateSource::Leaf, leaf)
+        let restored = self
+            .restore_signatures(height, CertificateSource::Leaf, &leaf)
             .await?;
-        Ok(LeafQueryData { leaf, qc })
+        Ok(LeafQueryData {
+            leaf: restored.unwrap_or(leaf),
+            qc,
+        })
+    }
+
+    /// `cert2`, as read from its row at `height`, with its signatures if this node still has them.
+    ///
+    /// `None` if they are damaged: without them it proves nothing, and one that counts as missing
+    /// is fetched from a peer, which repairs it.
+    pub(super) async fn restore_cert2_signatures<Types: NodeType>(
+        &mut self,
+        height: u64,
+        cert2: Certificate2<Types>,
+    ) -> QueryResult<Option<Certificate2<Types>>> {
+        self.restore_signatures(height, CertificateSource::Cert2, &cert2)
+            .await
     }
 
     /// `value`, as read from the row of `source` at `height`, with the signatures this node still
-    /// has. A certificate whose signatures are gone stays in digest form.
-    pub(super) async fn restore_signatures<T: StripSignatures + HasDigestForm>(
+    /// has, or `None` if they are damaged. A certificate whose signatures are gone stays in digest
+    /// form.
+    async fn restore_signatures<T: StripSignatures + HasDigestForm + Clone>(
         &mut self,
         height: u64,
         source: CertificateSource,
-        value: T,
-    ) -> QueryResult<T> {
+        value: &T,
+    ) -> QueryResult<Option<T>> {
+        let value = value.clone();
         if !value.has_digest_form() {
-            return Ok(value);
+            return Ok(Some(value));
         }
         let signatures = self.load_signatures(height, source).await?;
-        Ok(value.restore_signatures(&signatures).decode_error(format!(
-            "malformed {source:?} signatures at height {height}"
-        ))?)
+        let restored = value.restore_signatures(&signatures);
+        Ok(restored
+            .inspect_err(|err| {
+                tracing::error!(height, ?source, "stored signatures are damaged: {err:#}")
+            })
+            .ok())
     }
 
     async fn load_signatures(
@@ -151,10 +177,7 @@ impl Transaction<Prune> {
 #[cfg(test)]
 mod test {
     use committable::Committable;
-    use hotshot_types::{
-        consensus_signature::ConsensusQc, simple_certificate::Certificate2,
-        traits::signature_key::SchemeId,
-    };
+    use hotshot_types::{consensus_signature::ConsensusQc, traits::signature_key::SchemeId};
     use pretty_assertions::assert_eq;
     use serde_json::Value;
 
@@ -337,10 +360,15 @@ mod test {
         assert_eq!(cert2, chain.cert2(block));
     }
 
+    /// With damaged signatures a leaf is read in digest form, and a cert2 is missing, so that it is
+    /// fetched. Storing them again repairs the rows.
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_signatures_of_another_digest_are_an_error() {
+    async fn test_damaged_signatures_are_repaired_when_stored_again() {
         let db = TmpDb::init().await;
-        let (storage, _) = storage_with_chain(&db, SchemeId::SlhDsa).await;
+        let (storage, chain) = storage_with_chain(&db, SchemeId::SlhDsa).await;
+        let block = chain.tip();
+        let whole = chain.cert2(block).unwrap();
+        let stored = all_signature_rows(&storage).await;
 
         let mut tx = storage.write().await.unwrap();
         query("UPDATE certificate_signatures SET signatures = $1 WHERE height = $2")
@@ -352,15 +380,45 @@ mod test {
         tx.commit().await.unwrap();
 
         let mut tx = storage.read().await.unwrap();
-        let leaf: QueryResult<LeafQueryData<MockTypes>> =
-            tx.get_leaf(LeafId::Number(TIP as usize)).await;
-        let err = leaf.unwrap_err().to_string();
-        assert!(
-            err.contains("malformed Leaf signatures at height 3"),
-            "{err}"
-        );
-        let cert2: QueryResult<Option<Certificate2<MockTypes>>> = tx.load_cert2(TIP).await;
-        cert2.unwrap_err();
+        let leaf: LeafQueryData<MockTypes> =
+            tx.get_leaf(LeafId::Number(TIP as usize)).await.unwrap();
+        assert_eq!(*leaf.leaf(), block.leaf.leaf().clone().strip_signatures().0);
+        let cert2: Option<Certificate2<MockTypes>> = tx.load_cert2(TIP).await.unwrap();
+        assert_eq!(cert2, None);
+        drop(tx);
+
+        let mut tx = storage.write().await.unwrap();
+        tx.insert_leaf(&block.leaf).await.unwrap();
+        tx.insert_cert2(TIP, whole.clone()).await.unwrap();
+        tx.commit().await.unwrap();
+
+        assert_eq!(all_signature_rows(&storage).await, stored);
+        let mut tx = storage.read().await.unwrap();
+        let leaf = tx.get_leaf(LeafId::Number(TIP as usize)).await.unwrap();
+        assert_eq!(leaf, as_read(&block.leaf));
+        assert_eq!(tx.load_cert2(TIP).await.unwrap(), Some(whole));
+    }
+
+    /// A cert2 with damaged signatures is passed over, as the next one finalizes the same leaves.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_earliest_cert2_skips_damaged_signatures() {
+        let db = TmpDb::init().await;
+        let (storage, chain) = storage_with_chain(&db, SchemeId::SlhDsa).await;
+
+        for (damaged, earliest) in [(1, Some(2)), (2, Some(3)), (3, None)] {
+            let mut tx = storage.write().await.unwrap();
+            query("UPDATE certificate_signatures SET signatures = $1 WHERE height = $2")
+                .bind(b"other".to_vec())
+                .bind(damaged)
+                .execute(tx.as_mut())
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let mut tx = storage.read().await.unwrap();
+            let expected = earliest.and_then(|height: usize| chain.cert2(&chain.blocks()[height]));
+            assert_eq!(tx.load_earliest_cert2(0).await.unwrap(), expected);
+        }
     }
 
     /// Storage with the leaves and cert2s of a chain up to [`TIP`] signed with `scheme`.

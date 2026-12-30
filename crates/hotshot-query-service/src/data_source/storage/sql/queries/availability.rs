@@ -24,7 +24,6 @@ use super::{
     super::transaction::{Transaction, TransactionMode, query, query_as},
     BLOCK_COLUMNS, DecodeError, LEAF_COLUMNS, PAYLOAD_COLUMNS, PAYLOAD_METADATA_COLUMNS,
     QueryBuilder, VID_COMMON_COLUMNS, VID_COMMON_METADATA_COLUMNS,
-    signatures::CertificateSource,
 };
 use crate::{
     Header, MissingSnafu, Payload, QueryError, QueryResult,
@@ -451,9 +450,7 @@ where
             return Ok(None);
         };
         let cert2 = serde_json::from_value(json).decode_error("malformed cert2")?;
-        self.restore_signatures(height, CertificateSource::Cert2, cert2)
-            .await
-            .map(Some)
+        self.restore_cert2_signatures(height, cert2).await
     }
 }
 
