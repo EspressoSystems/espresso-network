@@ -14,8 +14,9 @@ The signatures are deleted for good. Turning the option off stops further deleti
 stripped epochs the node:
 
 - keeps every header, payload and leaf, with the same hashes. Certificates in leaves are in digest form.
-- keeps the finality certificate (`cert2`) of the last block of each epoch whole, and serves the leaves below it to
-  nodes that catch up.
+- keeps the finality certificate (`cert2`) of the last block of each epoch whole. A validator or query node of this
+  release that catches up from this node needs no other signatures: it checks that cert2 and the hashes from there down
+  to the leaf.
 - answers 410 for the SLH-DSA cert2 of any other block.
 - proves a leaf to a light client of this release through the header after the leaf. It cannot prove one to an older
   light client if the last block of the epoch is more than `ESPRESSO_NODE_API_SMALL_OBJECT_RANGE_LIMIT` (default 500)
@@ -34,24 +35,21 @@ block. The metrics are 0 otherwise.
 - `signature_stripping_missing_leaf_height`, `signature_stripping_missing_cert2_height`: the leaf or the cert2 is not
   stored. The node asks its peers for it.
 - `signature_stripping_mismatched_cert2_height`: the cert2 is stored, but it does not certify the stored leaf, or its
-  signatures were changed. The stored data is corrupted or forged. The node logs an error that says what differs, and
-  changes nothing.
+  signatures were changed. The stored data is corrupted or forged. The node logs an error that says what differs, asks
+  its peers for the cert2, and replaces the stored one only with one that certifies the stored leaf.
 
-A node that still fetches old blocks deletes nothing until it has the last block of each older 0.8 epoch, or of each one
-above its pruned height. Until then it shows one of the missing heights.
+The node goes on as soon as it has what was missing, so a node that lacks the last block of many epochs gets them one
+after the other. Until it has them all, for each 0.8 epoch above its pruned height, it deletes nothing.
 
-To repair a mismatch at height `H`, compare the leaf hashes in the log with `parent_leaf_commitment` in the header of
-block `H + 1` from a node that you trust (`/v1/availability/header/{H + 1}`):
+If a height stays in a metric, no peer sent a good answer:
 
-- If that is the hash of the stored leaf, or the log only reports the signatures, the cert2 is wrong. Stop the node,
-  delete the rows below, and start it again. It then asks its peers for the cert2. On Postgres the tables are in the
-  schema `hotshot`.
+- For a missing leaf or cert2, add a peer that has it. A node that stripped the epoch still has both.
+- For a mismatch at height `H`, compare the leaf hashes in the log with `parent_leaf_commitment` in the header of block
+  `H + 1` from a node that you trust (`/v1/availability/header/{H + 1}`). If it is the hash of the stored leaf, add a
+  peer that has the cert2. If not, the leaf is wrong, and other data can be wrong too: restore the database from a
+  backup, or sync a new one.
 
-  ```sql
-  DELETE FROM certificate_signatures WHERE height = H AND source = 'cert2';
-  DELETE FROM cert2 WHERE height = H;
-  ```
-
-- If not, the leaf is wrong, and other data can be wrong too. Restore the database from a backup, or sync a new one.
+The node deletes the signatures of at most 40 blocks a second, so that it does not hold up consensus. If you turn this
+on long after the upgrade, it can take days until the newest epochs are done.
 
 `signature_stripping_height` is the height up to which signatures are deleted.

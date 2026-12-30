@@ -75,7 +75,7 @@ message InclusionFinality {
   QuorumCertificate2 leaf_qc = 2;
 
   // Absent when the anchor is the leaf at the requested finalized height, which the client already
-  // trusts
+  // trusts. Otherwise a leaf of the same epoch as the proven leaf, which the client must check
   CommittedLeaf anchor = 3;
 }
 
@@ -126,9 +126,9 @@ message GetLightClientLeafProofRequest {
   // Whether the client accepts an `inclusion` proof, which exists for a leaf whose next header has
   // a `parent_leaf_commitment`. For such a leaf, `finalized` is then never ignored: the proof is
   // relative to the leaf at that height, at any distance, or the request fails. Without
-  // `finalized`, the proof is an `inclusion` proof if no stored cert2 is near the leaf. A
-  // `finalized` that is not above the requested height counts as absent, since a client that looks
-  // up a leaf by hash cannot tell
+  // `finalized`, the proof is an `inclusion` proof if the nearest stored cert2 is in the leaf's
+  // epoch but not near the leaf. A `finalized` that is not above the requested height counts as
+  // absent, since a client that looks up a leaf by hash cannot tell
   optional bool inclusion = 6;
 }
 

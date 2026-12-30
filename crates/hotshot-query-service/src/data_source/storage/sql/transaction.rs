@@ -751,28 +751,37 @@ impl crate::testing::consensus::SavePrunedHeight for Transaction<Write> {
     }
 
     async fn save_stripped_height(&mut self, stripped: StrippedHeight) -> anyhow::Result<()> {
-        Transaction::<Write>::save_stripped_height(self, stripped).await
+        Transaction::<Write>::save_stripped_height(self, stripped).await?;
+        Ok(())
     }
 }
 
 impl<Mode> Transaction<Mode> {
-    /// Record how far signatures are deleted.
+    /// Record how far signatures are deleted, and return the height now stored.
+    ///
+    /// A lower height than the stored one leaves it as is, as the signatures up to the stored one
+    /// are gone. The first height and the epoch height stay the ones that were stored first.
     pub(super) async fn save_stripped_height(
         &mut self,
         stripped: StrippedHeight,
-    ) -> anyhow::Result<()> {
-        query(
-            "INSERT INTO stripped_height (id, last_height, epoch_height) VALUES ($1, $2, $3)
-             ON CONFLICT (id) DO UPDATE SET last_height = excluded.last_height,
-             epoch_height = excluded.epoch_height",
-        )
-        .bind(Self::STRIPPED_HEIGHT_ID)
-        .bind(stripped.height as i64)
-        .bind(stripped.epoch_height as i64)
-        .execute(self.as_mut())
-        .await
-        .context("updating stripped height")?;
-        Ok(())
+    ) -> anyhow::Result<u64> {
+        let stmt = format!(
+            "INSERT INTO stripped_height (id, first_height, last_height, epoch_height)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (id) DO UPDATE SET last_height = {MAX_FN}(stripped_height.last_height, \
+             excluded.last_height)
+             RETURNING last_height",
+            MAX_FN = Db::MAX_FN,
+        );
+        let (stored,) = query_as::<(i64,)>(&stmt)
+            .bind(Self::STRIPPED_HEIGHT_ID)
+            .bind(stripped.first_height as i64)
+            .bind(stripped.height as i64)
+            .bind(stripped.epoch_height as i64)
+            .fetch_one(self.as_mut())
+            .await
+            .context("updating stripped height")?;
+        Ok(stored as u64)
     }
 }
 
@@ -1234,17 +1243,20 @@ impl<Mode: TransactionMode> PrunedHeightStorage for Transaction<Mode> {
     }
 
     async fn load_stripped_height(&mut self) -> anyhow::Result<Option<StrippedHeight>> {
-        let stripped = query_as::<(i64, i64)>(
-            "SELECT last_height, epoch_height FROM stripped_height WHERE id = $1",
+        let stripped = query_as::<(i64, i64, i64)>(
+            "SELECT first_height, last_height, epoch_height FROM stripped_height WHERE id = $1",
         )
         .bind(Self::STRIPPED_HEIGHT_ID)
         .fetch_optional(self.as_mut())
         .await
         .context("loading stripped height")?;
-        Ok(stripped.map(|(height, epoch_height)| StrippedHeight {
-            height: height as u64,
-            epoch_height: epoch_height as u64,
-        }))
+        Ok(
+            stripped.map(|(first_height, height, epoch_height)| StrippedHeight {
+                first_height: first_height as u64,
+                height: height as u64,
+                epoch_height: epoch_height as u64,
+            }),
+        )
     }
 }
 

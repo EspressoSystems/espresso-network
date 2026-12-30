@@ -8,7 +8,7 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::{
     block_time::{
-        BLOCK_TIME_POLL_INTERVAL, BlockTimesSender, HEADER_POLL_BUDGET, HeaderJson,
+        BLOCK_TIME_POLL_INTERVAL, BlockTimesSender, Cert2Json, HEADER_POLL_BUDGET, HeaderJson,
         HeaderVersionJson, MAX_HEADERS_PER_POLL, UnservedHeaders, header_route,
     },
     gaps::{Presence, find_gaps},
@@ -950,23 +950,40 @@ impl<C: Clock> NodeWatch<C> {
         }
     }
 
-    /// `send_head`; a 404 of a probe with a peer fetch route goes on to `send_peer_fetch`, one of a
-    /// boundary cert2 to `confirm_missing_cert2`.
+    /// `send_head`; a 404 of a probe with a peer fetch route goes on to `send_peer_fetch`. A
+    /// boundary cert2 is read instead, by `fetch_boundary_cert2`.
     async fn send_probe(&mut self, probe: &Probe) -> Result<(), FetchError> {
-        let answer = self.send_head(probe).await;
-        let Err(FetchError::NotFound) = answer else {
-            return answer;
-        };
         if let Probe::Point {
             kind: PointKind::BoundaryCert2,
             height,
         } = probe
         {
-            return self.confirm_missing_cert2(probe, *height).await;
+            return self.fetch_boundary_cert2(probe, *height).await;
         }
-        match probe.peer_fetch_route() {
-            Some(route) => self.send_peer_fetch(probe, &route).await,
-            None => answer,
+        let answer = self.send_head(probe).await;
+        match (&answer, probe.peer_fetch_route()) {
+            (Err(FetchError::NotFound), Some(route)) => self.send_peer_fetch(probe, &route).await,
+            _ => answer,
+        }
+    }
+
+    /// Reads the cert2 at `height`. One without its signatures proves nothing and counts as a 404,
+    /// although the node answers 200; a real 404 goes on to `confirm_missing_cert2`.
+    async fn fetch_boundary_cert2(
+        &mut self,
+        probe: &Probe,
+        height: Height,
+    ) -> Result<(), FetchError> {
+        self.pace(probe).await;
+        let http = &self.watchdog.system.http;
+        match http.get_json::<Cert2Json>(&self.node, &probe.route()).await {
+            Ok(cert2) if cert2.has_signatures() => Ok(()),
+            Ok(_) => {
+                tracing::debug!(node = %self.node.label, %height, "boundary cert2 lacks its signatures");
+                Err(FetchError::NotFound)
+            },
+            Err(FetchError::NotFound) => self.confirm_missing_cert2(probe, height).await,
+            Err(error) => Err(error),
         }
     }
 
@@ -1217,6 +1234,8 @@ mod tests {
         state_cert: Arc<Mutex<StateCertRoutes>>,
         /// Heights the cert2 route lacks.
         missing_cert2s: Arc<Mutex<BTreeSet<u64>>>,
+        /// Heights whose cert2 the node has without its signatures.
+        cert2s_without_signatures: Arc<Mutex<BTreeSet<u64>>>,
         /// First height with a version 0.6 header; the headers below it are version 0.4.
         first_v6_height: Arc<AtomicU64>,
         tip: Arc<AtomicU64>,
@@ -1282,10 +1301,15 @@ mod tests {
             ["v1", "availability", "cert2", height] => {
                 let height: u64 = height.parse().unwrap();
                 if node.missing_cert2s.lock().unwrap().contains(&height) {
-                    (StatusCode::NOT_FOUND, String::new())
-                } else {
-                    ok("")
+                    return (StatusCode::NOT_FOUND, String::new());
                 }
+                let stripped = node.cert2s_without_signatures.lock().unwrap();
+                let tag = if stripped.contains(&height) {
+                    "SLH_DSA_SHA2_128F_QC_DIGEST"
+                } else {
+                    "SLH_DSA_SHA2_128F_QC"
+                };
+                ok(&format!(r#"{{"signatures":["{tag}~AA",{{"bits":4}}]}}"#))
             },
             ["v1", "light-client", "leaf", _] if flag(&node.failing_points) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, String::new())
@@ -1355,6 +1379,7 @@ mod tests {
             headers_missing: Arc::default(),
             state_cert: Arc::default(),
             missing_cert2s: Arc::default(),
+            cert2s_without_signatures: Arc::default(),
             first_v6_height: Arc::default(),
             tip: Arc::new(AtomicU64::new(1_000)),
             config: Arc::new(Mutex::new(CONFIG_OFF.to_owned())),
@@ -2397,6 +2422,7 @@ mod tests {
             .lock()
             .unwrap()
             .extend([90, 120, 180, 181]);
+        fake.cert2s_without_signatures.lock().unwrap().insert(210);
         let harness = Harness::new(None).await;
         harness.set_height(&node, 300);
         let epochs = harness
@@ -2412,12 +2438,12 @@ mod tests {
         let missing: Vec<_> = watch.missing.set().rows().map(|row| row.key).collect();
         assert_eq!(
             missing,
-            [RowKey::Point {
+            [180, 210].map(|height| RowKey::Point {
                 kind: PointKind::BoundaryCert2,
-                height: Height(180),
-            }]
+                height: Height(height),
+            })
         );
-        assert_eq!(not_found_units(&watch), 1);
+        assert_eq!(not_found_units(&watch), 2);
 
         // Without a header the block may be one that has a cert2, so the 404 stands.
         fake.headers_missing.store(true, Ordering::SeqCst);

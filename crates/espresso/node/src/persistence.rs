@@ -2216,6 +2216,69 @@ mod tests {
         );
     }
 
+    /// The cert2 of an epoch's last block is stored with the first proposal of the next epoch,
+    /// before either block is decided. A node that restarts in between has it nowhere else, so the
+    /// decide of the block must deliver it.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_cert2_stored_before_the_decide_is_delivered<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) {
+        use hotshot_new_protocol::storage::NewProtocolStorage;
+
+        let tmp = P::tmp_storage().await;
+        let chain = consecutive_height_chain(4).await;
+        let boundary = cert2_for(&chain[1].0);
+        let newest = cert2_for(&chain[3].0);
+
+        let storage = Arc::new(P::connect(&tmp).await);
+        decide_range(&*storage, &chain, 0..1, &NullEventConsumer).await;
+        NewProtocolStorage::append_boundary_cert2(
+            &storage,
+            chain[1].0.view_number(),
+            boundary.clone(),
+        )
+        .await
+        .unwrap();
+        drop(storage);
+
+        // After the restart, block 3 decides blocks 1 and 2 without a cert2 of their own.
+        let storage = P::connect(&tmp).await;
+        let leaves = chain[1..]
+            .iter()
+            .rev()
+            .map(|(leaf, qc)| (leaf_info(leaf.clone()), qc.clone()))
+            .collect::<Vec<_>>();
+        storage
+            .persist_decided_leaves(
+                leaves
+                    .iter()
+                    .map(|(info, qc)| (info, CertificatePair::non_epoch_change(qc.clone()))),
+                vec![&newest],
+                &NullEventConsumer,
+            )
+            .await
+            .unwrap();
+        let consumer = EventCollector::default();
+        storage
+            .process_decided_events(ViewNumber::new(3), &consumer)
+            .await
+            .unwrap();
+
+        let cert2s = consumer
+            .events
+            .read()
+            .await
+            .iter()
+            .filter_map(|event| match event {
+                CoordinatorEvent::NewDecide {
+                    leaf_infos, cert2, ..
+                } => Some((leaf_infos[0].leaf.view_number().u64(), cert2.clone()?)),
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(cert2s, BTreeMap::from([(1, boundary), (3, newest)]));
+    }
+
     /// Processing that falls behind must still deliver the cert2 of every decide it catches up on.
     /// The cert2 of an epoch's last block is the only proof of that epoch, and storage deletes it
     /// once the event is out.
@@ -2287,7 +2350,7 @@ mod tests {
     #[rstest::rstest]
     #[case::postgres(PhantomData::<crate::persistence::sql::postgres::Persistence>, 1)]
     #[case::sqlite(PhantomData::<crate::persistence::sql::sqlite::Persistence>, 1)]
-    // The file backend deletes a leaf one decide later.
+    // The file backend also keeps the leaf it takes for the one already delivered.
     #[case::fs(PhantomData::<crate::persistence::fs::Persistence>, 2)]
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     pub async fn test_processed_decides_keep_only_the_anchor<P: TestablePersistence>(

@@ -297,6 +297,9 @@ impl<Types: NodeType> BlockInfo<Types> {
 
 pub trait UpdateAvailabilityData<Types: NodeType> {
     /// Append information about a new block to the database.
+    ///
+    /// `Ok` means that the leaf and, if `info` has one, the cert2 are stored: the caller may delete
+    /// its own copies. The payload and the VID data may still be missing.
     fn append(&self, info: BlockInfo<Types>) -> impl Send + Future<Output = anyhow::Result<()>>;
 
     /// Append a payload for a block whose leaf was already decided without one.

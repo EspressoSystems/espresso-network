@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
     ops::Range,
+    slice,
     sync::Arc,
 };
 
@@ -14,7 +15,8 @@ use committable::Committable;
 use espresso_types::{
     BLOCK_MERKLE_TREE_HEIGHT, BlockMerkleCommitment, BlockMerkleTree, Certificate2, ChainId,
     DECAF_CHAIN_ID, DrbAndHeaderUpgradeVersion, Header, Leaf2, NamespaceId, PubKey, SeqTypes,
-    StakeTableState, Transaction, ValidatorSet, v0_3::consensus_scheme,
+    StakeTableState, Transaction, ValidatorSet,
+    v0_3::{StakeTableEvent, consensus_scheme},
 };
 use futures::future::try_join;
 use hotshot_query_service_types::{
@@ -37,6 +39,8 @@ use crate::{
     consensus::{
         header::HeaderProof,
         leaf::{LeafProof, LeafProofHint},
+        namespace::NamespaceProof,
+        payload::PayloadProof,
         quorum::{Quorum, StakeTable, StakeTablePair, StakeTableQuorum},
     },
     metrics::LightClientMetrics,
@@ -542,9 +546,10 @@ where
         // Go from the top down: what a lower header commits to counts only once that header is bound.
         let mut child = known_finalized;
         let mut unbound = leaves;
-        while child.block_header().parent_leaf_commitment() == Some(child.parent_commitment())
+        while commits_to_parent_leaf(child)
             && let Some((leaf, below)) = unbound.split_last()
         {
+            check_header_names_parent(child)?;
             child = leaf.leaf();
             unbound = below;
         }
@@ -897,24 +902,47 @@ where
                 .payload_proofs_in_range(start as u64, end as u64),
         )
         .await?;
-        ensure!(
-            headers.len() == proofs.len(),
-            "server returned wrong number of payload proofs for range {start}..{end} ({})",
-            proofs.len(),
-        );
-        headers
-            .into_iter()
-            .zip(proofs)
-            .map(|(header, proof)| {
-                let (payload, vid_common) = proof
-                    .verify_with_vid_common(&header)
-                    .map_err(|err| self.verification_failure(err))?;
-                Ok((
-                    BlockQueryData::new(header.clone(), payload),
-                    VidCommonQueryData::new(header, vid_common),
-                ))
-            })
-            .collect()
+        let range = start as u64..end as u64;
+        self.verify_payloads(slice::from_ref(&range), &headers, proofs)
+            .await
+    }
+
+    /// Verify the payload `proofs` for the `headers` of `ranges`, or else fetch better ones.
+    ///
+    /// The proofs were fetched along with the headers, so the first answer was taken before anything
+    /// could check it. If it is bad, each peer is asked again until one has proofs that verify.
+    async fn verify_payloads(
+        &self,
+        ranges: &[Range<u64>],
+        mut headers: &[Header],
+        proofs: Vec<PayloadProof>,
+    ) -> Result<Vec<(BlockQueryData<SeqTypes>, VidCommonQueryData<SeqTypes>)>> {
+        match verify_payload_proofs(headers, proofs) {
+            Ok(blocks) => return Ok(blocks),
+            Err(err) => tracing::info!(
+                ?ranges,
+                err = %format_args!("{err:#}"),
+                "payload proofs failed verification, fetching each range again"
+            ),
+        }
+
+        let mut blocks = vec![];
+        for range in ranges {
+            let (run, rest) = headers.split_at((range.end - range.start) as usize);
+            headers = rest;
+            let run = self
+                .server
+                .get_verified(
+                    |server| server.payload_proofs_in_range(range.start, range.end),
+                    |proofs| async move {
+                        verify_payload_proofs(run, proofs)
+                            .map_err(|err| self.verification_failure(err))
+                    },
+                )
+                .await?;
+            blocks.extend(run);
+        }
+        Ok(blocks)
     }
 
     /// Fetch and verify the blocks and VID common data for a set of height ranges.
@@ -947,27 +975,11 @@ where
             }
         };
         let (leaves, proofs) = try_join(self.fetch_leaves_for_ranges(ranges), proofs).await?;
-        ensure!(
-            leaves.len() == proofs.len(),
-            "server returned {} payload proofs for {} heights",
-            proofs.len(),
-            leaves.len(),
-        );
-
-        leaves
-            .into_iter()
-            .zip(proofs)
-            .map(|(leaf, proof)| {
-                let header = leaf.header().clone();
-                let (payload, vid_common) = proof
-                    .verify_with_vid_common(&header)
-                    .map_err(|err| self.verification_failure(err))?;
-                Ok((
-                    BlockQueryData::new(header.clone(), payload),
-                    VidCommonQueryData::new(header, vid_common),
-                ))
-            })
-            .collect()
+        let headers = leaves
+            .iter()
+            .map(|leaf| leaf.header().clone())
+            .collect::<Vec<_>>();
+        self.verify_payloads(ranges, &headers, proofs).await
     }
 
     /// Fetch and verify the transactions in the given namespace of the requested block.
@@ -1009,25 +1021,22 @@ where
         let headers = self
             .fetch_headers_in_range(start_height, end_height)
             .await?;
-        let proofs = self
-            .server
-            .namespace_proofs_in_range(start_height as u64, end_height as u64, namespace)
-            .await?;
-        ensure!(
-            proofs.len() == headers.len(),
-            "server returned wrong number of namespace proofs (expected {}, got {})",
-            headers.len(),
-            proofs.len()
-        );
-        proofs
-            .into_iter()
-            .zip(&headers)
-            .map(|(proof, header)| {
-                proof
-                    .verify(header, namespace)
-                    .map_err(|err| self.verification_failure(err))
-            })
-            .collect()
+        let headers = &headers;
+        self.server
+            .get_verified(
+                |server| {
+                    server.namespace_proofs_in_range(
+                        start_height as u64,
+                        end_height as u64,
+                        namespace,
+                    )
+                },
+                |proofs| async move {
+                    verify_namespace_proofs(headers, proofs, namespace)
+                        .map_err(|err| self.verification_failure(err))
+                },
+            )
+            .await
     }
 
     /// Fetch and verify the transactions in the given namespaces of blocks in the range
@@ -1044,40 +1053,22 @@ where
         let headers = self
             .fetch_headers_in_range(start_height, end_height)
             .await?;
-        let proofs = self
-            .server
-            .namespaces_proofs_in_range(start_height as u64, end_height as u64, namespaces)
-            .await?;
-        ensure!(
-            proofs.len() == headers.len(),
-            "server returned wrong number of namespace proofs (expected {}, got {})",
-            headers.len(),
-            proofs.len()
-        );
-        proofs
-            .into_iter()
-            .zip(&headers)
-            .map(|(proofs, header)| {
-                namespaces
-                    .iter()
-                    .filter(|namespace| header.ns_table().find_ns_id(namespace).is_some())
-                    .map(|&namespace| {
-                        let transactions = proofs
-                            .get(&namespace)
-                            .with_context(|| {
-                                format!(
-                                    "server returned no proof for namespace {namespace} in block \
-                                     {}",
-                                    header.height()
-                                )
-                            })
-                            .and_then(|proof| proof.verify(header, namespace))
-                            .map_err(|err| self.verification_failure(err))?;
-                        Ok((namespace, transactions))
-                    })
-                    .collect()
-            })
-            .collect()
+        let headers = &headers;
+        self.server
+            .get_verified(
+                |server| {
+                    server.namespaces_proofs_in_range(
+                        start_height as u64,
+                        end_height as u64,
+                        namespaces,
+                    )
+                },
+                |proofs| async move {
+                    verify_namespaces_proofs(headers, proofs, namespaces)
+                        .map_err(|err| self.verification_failure(err))
+                },
+            )
+            .await
     }
 
     /// Fetch and verify the stake table for the requested epoch.
@@ -1161,70 +1152,27 @@ where
 
         // Replay one epoch at a time from the lower bound stake table to the requested epoch.
         for epoch in *lower_bound + 1..=*epoch {
-            let events = self
-                .server
-                .stake_table_events(EpochNumber::new(epoch))
-                .await?;
-            let num_events = events.len();
-            tracing::debug!(epoch, num_events, "reconstruct stake table");
-            for event in events {
-                tracing::debug!(epoch, ?event, "replay event");
-                if let Err(err) = stake_table.apply_event(event).context("applying event")? {
-                    tracing::warn!("allowed error in event: {err:#}");
-                }
-            }
-
-            let next_quorum = Arc::new(stake_table_state_to_quorum(
-                &stake_table,
-                epoch_root_protocol_version,
-            )?);
-
-            let root_height = root_block_in_epoch(epoch - 1, self.epoch_height);
-            let root = {
-                let quorums = (prev_quorum.clone(), next_quorum.clone());
-                self.fetch_header_with_quorum(
-                    BlockId::Number(root_height as usize),
-                    move |_epoch| StakeTableQuorum::new(quorums.clone(), self.epoch_height),
+            let (next_stake_table, next_quorum, root_version) = self
+                .fetch_next_stake_table(
+                    epoch,
+                    &stake_table,
+                    &prev_quorum,
+                    epoch_root_protocol_version,
                 )
-                .await
-                .context(format!("fetching epoch root for {epoch}"))?
-            };
-            if let Some(hash) = root.next_stake_table_hash() {
-                if hash != stake_table.commit() {
-                    return Err(self.verification_failure(anyhow!(
-                        "epoch {epoch} root {root_height} stake table hash {hash} does not match \
-                         reconstructed hash {}",
-                        stake_table.commit(),
-                    )));
-                }
-            } else if self.decaf() && root.version() < DrbAndHeaderUpgradeVersion::VERSION {
-                // Decaf briefly ran a version of PoS where epoch root headers did not contain the
-                // hash of the expected stake table, and so we can not verify that we computed the
-                // correct stake table. Since this applies only to Decaf, which is a testnet, it is
-                // acceptable to trust that the server supplied the correct events in this case.
-                tracing::debug!(
-                    ?epoch,
-                    root_height,
-                    computed_hash = %stake_table.commit(),
-                    "trusting stake table prior to DRB upgrade on Decaf",
-                );
-            } else {
-                return Err(self.verification_failure(anyhow!(
-                    "epoch {epoch} root {root_height} does not have next stake table hash"
-                )));
-            }
+                .await?;
+            stake_table = next_stake_table;
 
             // Cache the reconstructed stake table in the database. We store
             // `epoch_root_protocol_version` (snapshot for this epoch, used by cache hits) and
-            // `root.version()` (snapshot for `epoch + 1`, used to seed iter 1 of a future
-            // catchup that resumes from this row).
+            // `root_version` (snapshot for `epoch + 1`, used to seed iter 1 of a future catchup
+            // that resumes from this row).
             if let Err(err) = self
                 .metrics
                 .db_write(self.db.insert_stake_table(
                     EpochNumber::new(epoch),
                     &stake_table,
                     epoch_root_protocol_version,
-                    root.version(),
+                    root_version,
                 ))
                 .await
             {
@@ -1233,14 +1181,100 @@ where
                 tracing::warn!(epoch, "failed to cache stake table: {err:#}");
             }
 
-            tracing::info!(epoch, num_events, "finished stake table catchup for epoch");
+            tracing::info!(epoch, "finished stake table catchup for epoch");
             catchup.epoch_done();
             self.metrics.stake_table_verified(EpochNumber::new(epoch));
             prev_quorum = next_quorum;
-            epoch_root_protocol_version = root.version();
+            epoch_root_protocol_version = root_version;
         }
 
         Ok(self.cache_stake_table(epoch, prev_quorum).await)
+    }
+
+    /// Fetch the events of `epoch`, and replay them on the stake table of the epoch before.
+    ///
+    /// Returns the stake table of `epoch`, its quorum, and the version of the root header it was
+    /// checked against.
+    async fn fetch_next_stake_table(
+        &self,
+        epoch: u64,
+        prev: &StakeTableState,
+        prev_quorum: &Arc<StakeTable>,
+        epoch_root_protocol_version: Version,
+    ) -> Result<(StakeTableState, Arc<StakeTable>, Version)> {
+        self.server
+            .get_verified(
+                |server| server.stake_table_events(EpochNumber::new(epoch)),
+                |events| {
+                    self.replay_stake_table_events(
+                        epoch,
+                        events,
+                        prev.clone(),
+                        prev_quorum.clone(),
+                        epoch_root_protocol_version,
+                    )
+                },
+            )
+            .await
+    }
+
+    async fn replay_stake_table_events(
+        &self,
+        epoch: u64,
+        events: Vec<StakeTableEvent>,
+        mut stake_table: StakeTableState,
+        prev_quorum: Arc<StakeTable>,
+        epoch_root_protocol_version: Version,
+    ) -> Result<(StakeTableState, Arc<StakeTable>, Version)> {
+        let num_events = events.len();
+        tracing::debug!(epoch, num_events, "reconstruct stake table");
+        for event in events {
+            tracing::debug!(epoch, ?event, "replay event");
+            if let Err(err) = stake_table.apply_event(event).context("applying event")? {
+                tracing::warn!("allowed error in event: {err:#}");
+            }
+        }
+
+        let next_quorum = Arc::new(stake_table_state_to_quorum(
+            &stake_table,
+            epoch_root_protocol_version,
+        )?);
+
+        let root_height = root_block_in_epoch(epoch - 1, self.epoch_height);
+        let root = {
+            let quorums = (prev_quorum, next_quorum.clone());
+            self.fetch_header_with_quorum(BlockId::Number(root_height as usize), move |_epoch| {
+                StakeTableQuorum::new(quorums.clone(), self.epoch_height)
+            })
+            .await
+            .context(format!("fetching epoch root for {epoch}"))?
+        };
+        if let Some(hash) = root.next_stake_table_hash() {
+            if hash != stake_table.commit() {
+                return Err(self.verification_failure(anyhow!(
+                    "epoch {epoch} root {root_height} stake table hash {hash} does not match \
+                     reconstructed hash {}",
+                    stake_table.commit(),
+                )));
+            }
+        } else if self.decaf() && root.version() < DrbAndHeaderUpgradeVersion::VERSION {
+            // Decaf briefly ran a version of PoS where epoch root headers did not contain the
+            // hash of the expected stake table, and so we can not verify that we computed the
+            // correct stake table. Since this applies only to Decaf, which is a testnet, it is
+            // acceptable to trust that the server supplied the correct events in this case.
+            tracing::debug!(
+                ?epoch,
+                root_height,
+                computed_hash = %stake_table.commit(),
+                "trusting stake table prior to DRB upgrade on Decaf",
+            );
+        } else {
+            return Err(self.verification_failure(anyhow!(
+                "epoch {epoch} root {root_height} does not have next stake table hash"
+            )));
+        }
+
+        Ok((stake_table, next_quorum, root.version()))
     }
 
     /// Fetch and verify the requested leaf.
@@ -1347,6 +1381,7 @@ where
             leaf.height(),
             leaf.hash(),
         );
+        check_header_names_parent(leaf.leaf())?;
         Ok(leaf)
     }
 
@@ -1368,6 +1403,18 @@ where
         Q: Send + Quorum,
     {
         let claimed = proof.leaves().first().context("empty leaf chain")?;
+        // A lookup by hash can meet a leaf at the height of the one we trust. There is only one.
+        if let Some(trusted) = trusted
+            && trusted.height() == claimed.height()
+        {
+            ensure!(
+                trusted.commit() == claimed.commit(),
+                "server returned leaf {} at height {}, where we trust leaf {}",
+                claimed.commit(),
+                claimed.height(),
+                trusted.commit()
+            );
+        }
         let trusted = trusted.filter(|trusted| trusted.height() > claimed.height());
 
         let Some(epoch) = proof.epoch(self.epoch_height)? else {
@@ -1552,6 +1599,22 @@ fn commits_to_parent_leaf(leaf: &Leaf2) -> bool {
     leaf.block_header().parent_leaf_commitment().is_some()
 }
 
+/// Check that the parent the header of `leaf` commits to, if any, is the parent of `leaf`.
+///
+/// Validators sign no other leaf, but a proof by signatures shows only what the holders of the keys
+/// signed.
+fn check_header_names_parent(leaf: &Leaf2) -> Result<()> {
+    if let Some(parent) = leaf.block_header().parent_leaf_commitment() {
+        ensure!(
+            parent == leaf.parent_commitment(),
+            "header {} commits to parent leaf {parent}, but its leaf extends {}",
+            leaf.height(),
+            leaf.parent_commitment()
+        );
+    }
+    Ok(())
+}
+
 fn requested_height(id: LeafRequest) -> Option<u64> {
     match id {
         LeafRequest::Leaf(LeafId::Number(h)) | LeafRequest::Header(BlockId::Number(h)) => {
@@ -1590,6 +1653,79 @@ fn verify_header_proof(
         header.commit(),
     );
     Ok(header)
+}
+
+fn verify_payload_proofs(
+    headers: &[Header],
+    proofs: Vec<PayloadProof>,
+) -> Result<Vec<(BlockQueryData<SeqTypes>, VidCommonQueryData<SeqTypes>)>> {
+    ensure!(
+        headers.len() == proofs.len(),
+        "server returned {} payload proofs for {} heights",
+        proofs.len(),
+        headers.len(),
+    );
+    headers
+        .iter()
+        .zip(proofs)
+        .map(|(header, proof)| {
+            let (payload, vid_common) = proof.verify_with_vid_common(header)?;
+            Ok((
+                BlockQueryData::new(header.clone(), payload),
+                VidCommonQueryData::new(header.clone(), vid_common),
+            ))
+        })
+        .collect()
+}
+
+fn verify_namespace_proofs(
+    headers: &[Header],
+    proofs: Vec<NamespaceProof>,
+    namespace: NamespaceId,
+) -> Result<Vec<Vec<Transaction>>> {
+    ensure!(
+        proofs.len() == headers.len(),
+        "server returned wrong number of namespace proofs (expected {}, got {})",
+        headers.len(),
+        proofs.len()
+    );
+    proofs
+        .into_iter()
+        .zip(headers)
+        .map(|(proof, header)| proof.verify(header, namespace))
+        .collect()
+}
+
+fn verify_namespaces_proofs(
+    headers: &[Header],
+    proofs: Vec<HashMap<NamespaceId, NamespaceProof>>,
+    namespaces: &[NamespaceId],
+) -> Result<Vec<HashMap<NamespaceId, Vec<Transaction>>>> {
+    ensure!(
+        proofs.len() == headers.len(),
+        "server returned wrong number of namespace proofs (expected {}, got {})",
+        headers.len(),
+        proofs.len()
+    );
+    proofs
+        .into_iter()
+        .zip(headers)
+        .map(|(proofs, header)| {
+            namespaces
+                .iter()
+                .filter(|namespace| header.ns_table().find_ns_id(namespace).is_some())
+                .map(|&namespace| {
+                    let proof = proofs.get(&namespace).with_context(|| {
+                        format!(
+                            "server returned no proof for namespace {namespace} in block {}",
+                            header.height()
+                        )
+                    })?;
+                    Ok((namespace, proof.verify(header, namespace)?))
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn header_matches_id(header: &Header, id: BlockId<SeqTypes>) -> bool {
@@ -1635,7 +1771,7 @@ mod test {
     use super::*;
     use crate::{
         client::FallbackClient,
-        storage::SqlStorage,
+        storage::{LightClientSqliteOptions, SqlStorage},
         testing::{
             AlwaysTrueQuorum, TestClient, leaf_chain, random_validator, register_validator_events,
         },
@@ -1884,6 +2020,56 @@ mod test {
             .unwrap_err();
         assert!(
             err.to_string().contains("the header under trusted leaf 4"),
+            "{err:#}"
+        );
+    }
+
+    /// Nor for another leaf at the height of the trusted one, which a lookup by hash can ask for.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_verify_leaf_proof_rejects_other_leaf_at_trusted_height() {
+        let client = TestClient::default();
+        let trusted = client.leaf(1).await;
+        let lc = trusting(&client, 1).await;
+        let quorum = |_| AlwaysTrueQuorum::new(100);
+
+        let mut forked = LeafProof::default();
+        for leaf in leaf_chain(1..=3, DRB_AND_HEADER_UPGRADE_VERSION).await {
+            forked.push(leaf);
+        }
+        lc.verify_leaf_proof(&forked, None, quorum).await.unwrap();
+        let err = lc
+            .verify_leaf_proof(&forked, Some(trusted.leaf()), quorum)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("where we trust leaf"), "{err:#}");
+    }
+
+    /// Fetching more old leaves than the cache holds does not make the client forget the newest leaf
+    /// it trusts, and with it accept signatures for the leaves in between.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_range_fetch_keeps_the_trusted_leaf() {
+        const NUM_LEAVES: usize = 3;
+        let client = TestClient::default();
+        client.set_upgrade(1, SLH_DSA_VERSION).await;
+        client.leaf(20).await;
+        let db = LightClientSqliteOptions {
+            num_leaves: NUM_LEAVES as u32,
+            ..Default::default()
+        }
+        .connect()
+        .await
+        .unwrap();
+        db.insert_leaf(client.leaf(20).await).await.unwrap();
+        let lc = LightClient::from_genesis(db, client.clone(), client.genesis().await);
+
+        // Backfill goes from old to new leaves, so no leaf of the range is above the next one.
+        lc.fetch_leaves_in_range(1, 3 + NUM_LEAVES).await.unwrap();
+        client.ignore_finalized_hints().await;
+        let err = lc.fetch_leaf(LeafId::Number(10)).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("server returned a signature proof"),
             "{err:#}"
         );
     }
@@ -2651,11 +2837,37 @@ mod test {
     async fn test_fetch_leaves_in_range_rejects_leaf_its_child_header_contradicts() {
         let client = TestClient::default();
         client.set_upgrade(1, SLH_DSA_VERSION).await;
-        client.forge_header(2, 4).await;
+        client.leaf(6).await;
+        let forged_header = client.fork().await;
+        forged_header.forge_header(2, 4).await;
+        // Here every header is right.
+        let forged_leaf = client.fork().await;
+        forged_leaf.forge_leaf(2, 4).await;
+        assert_eq!(
+            forged_leaf.leaf(2).await.header(),
+            client.leaf(2).await.header()
+        );
+        assert_ne!(forged_leaf.leaf(2).await, client.leaf(2).await);
 
-        let lc = trusting(&client, 4).await;
-        let err = lc.fetch_leaves_in_range(1, 5).await.unwrap_err();
-        assert!(err.to_string().contains("block Merkle root"), "{err:#}");
+        for forged in [forged_leaf, forged_header] {
+            let lc = trusting(&forged, 4).await;
+            let err = lc.fetch_leaves_in_range(1, 5).await.unwrap_err();
+            assert!(
+                err.to_string().contains("commits to parent leaf"),
+                "{err:#}"
+            );
+
+            // Such a leaf does not get to be the end of a range either, whoever signed it.
+            forged.sign_cert2_for_leaf(4).await;
+            let genesis = forged.genesis().await;
+            let db = SqlStorage::default().await.unwrap();
+            let lc = LightClient::from_genesis(db, forged, genesis);
+            let err = lc.fetch_leaf(LeafId::Number(4)).await.unwrap_err();
+            assert!(
+                err.to_string().contains("commits to parent leaf"),
+                "{err:#}"
+            );
+        }
     }
 
     /// A header from 0.8 commits to its parent leaf, so there is no other chain below it.
@@ -2720,6 +2932,79 @@ mod test {
         let (lc, _) = trusting_peers(&[&bad, &good], 6).await;
         let txs = lc.fetch_namespace(BlockId::Number(3), namespace).await;
         assert_eq!(txs.unwrap(), [tx]);
+    }
+
+    /// So is a range of data, where one bad item makes the answer useless.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_bad_range_data_moves_to_next_peer() {
+        let good = TestClient::default();
+        let namespace = NamespaceId::from(1u32);
+        let tx = Transaction::new(namespace, vec![1, 2, 3]);
+        good.add_block(3, vec![tx.clone()]).await;
+        good.leaf(62).await;
+        let bad = good.fork().await;
+        bad.return_invalid_payload(3).await;
+
+        for heights in [vec![2, 3, 4], vec![2, 3, 4, 60, 61, 62]] {
+            let (lc, metrics) = trusting_peers(&[&bad, &good], 62).await;
+            let fetched = if heights.len() == 3 {
+                lc.fetch_blocks_and_vid_common_in_range(2, 5).await
+            } else {
+                lc.fetch_blocks_and_vid_common_for_ranges(&[2..5, 60..63])
+                    .await
+            }
+            .unwrap();
+            assert_eq!(fetched.len(), heights.len());
+            for ((block, _), height) in fetched.iter().zip(heights) {
+                assert_eq!(block.height(), height);
+                assert_eq!(*block.payload(), good.payload(height as usize).await);
+            }
+            let failures = metrics.get_counter("verification_failures").unwrap();
+            assert_eq!(failures.get(), 1);
+        }
+
+        let (lc, _) = trusting_peers(&[&bad, &good], 62).await;
+        let txs = lc.fetch_namespaces_in_range(3, 4, namespace).await;
+        assert_eq!(txs.unwrap(), [vec![tx.clone()]]);
+        let txs = lc.fetch_all_namespaces_in_range(3, 4, &[namespace]).await;
+        assert_eq!(txs.unwrap(), [HashMap::from([(namespace, vec![tx])])]);
+    }
+
+    /// Stake tables decide which signatures count, so events from one peer must not spoil the proofs
+    /// of the others.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_bad_stake_table_events_move_to_next_peer() {
+        let good = TestClient::with_epoch_height(10);
+        let leaf = good.leaf(65).await;
+        let epoch = good.genesis().await.first_epoch_with_dynamic_stake_table + 2;
+        assert!(epoch_from_block_number(leaf.height(), 10) > *epoch);
+
+        let invalid = good.fork().await;
+        invalid.return_invalid_quorum(epoch).await;
+        let missing = good.fork().await;
+        missing.forget_quorum(epoch).await;
+        for bad in [invalid, missing] {
+            let lc = untrusting_peers(&[&bad, &good]).await;
+            assert_eq!(lc.fetch_leaf(LeafId::Number(65)).await.unwrap(), leaf);
+            assert_eq!(
+                *lc.quorum_for_epoch(epoch).await.unwrap(),
+                good.quorum_for_epoch(epoch).await.into()
+            );
+
+            let lc = untrusting_peers(&[&bad, &bad]).await;
+            lc.fetch_leaf(LeafId::Number(65)).await.unwrap_err();
+        }
+    }
+
+    /// A light client of `peers`, tried in order, that knows only the genesis.
+    async fn untrusting_peers(
+        peers: &[&TestClient],
+    ) -> LightClient<SqlStorage, FallbackClient<TestClient>> {
+        let genesis = peers[0].genesis().await;
+        let client = FallbackClient::new(peers.iter().copied().cloned().collect()).unwrap();
+        LightClient::from_genesis(SqlStorage::default().await.unwrap(), client, genesis)
     }
 
     /// A light client of `peers`, tried in order, that trusts the leaf at `height`.

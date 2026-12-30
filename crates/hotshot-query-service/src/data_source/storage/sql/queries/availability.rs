@@ -24,7 +24,6 @@ use super::{
     super::transaction::{Transaction, TransactionMode, query, query_as},
     BLOCK_COLUMNS, DecodeError, LEAF_COLUMNS, PAYLOAD_COLUMNS, PAYLOAD_METADATA_COLUMNS,
     QueryBuilder, VID_COMMON_COLUMNS, VID_COMMON_METADATA_COLUMNS,
-    signatures::CertificateSource,
 };
 use crate::{
     Header, MissingSnafu, Payload, QueryError, QueryResult,
@@ -170,7 +169,7 @@ where
         Ok(query
             .query(&sql)
             .fetch(self.as_mut())
-            .map(|res| LeafQueryData::from_row(&res?))
+            .map(|res| LeafQueryData::from_row(&res?).map(LeafQueryData::into_digest_form))
             .map_err(QueryError::from)
             .collect()
             .await)
@@ -326,7 +325,7 @@ where
         query
             .query(&sql)
             .fetch(self.as_mut())
-            .map(|res| LeafQueryData::from_row(&res?))
+            .map(|res| LeafQueryData::from_row(&res?).map(LeafQueryData::into_digest_form))
             .map_err(QueryError::from)
             .try_collect()
             .await
@@ -435,9 +434,7 @@ where
         let Some(cert2) = self.load_cert2_row(height).await? else {
             return Ok(None);
         };
-        self.restore_signatures(height, CertificateSource::Cert2, cert2)
-            .await
-            .map(Some)
+        self.restore_cert2_signatures(height, cert2).await
     }
 }
 

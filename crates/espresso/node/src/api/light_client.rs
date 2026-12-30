@@ -126,7 +126,7 @@ where
     // A client that looks up a leaf by hash cannot tell whether the leaf it trusts is above it.
     let Some(finalized) = finalized.filter(|finalized| *finalized > requested) else {
         let Some(anchor) =
-            distant_committed_leaf(state, requested, fetch_timeout, chain_limit).await?
+            distant_committed_leaf(state, &requested_leaf, fetch_timeout, chain_limit).await?
         else {
             return get_leaf_proof(state, requested_leaf, None, fetch_timeout, chain_limit).await;
         };
@@ -179,11 +179,15 @@ where
     }
 }
 
-/// The leaf the earliest stored cert2 at or after `requested` commits, if a chain of `chain_limit`
-/// leaves does not reach it and the header after `requested` commits to its parent leaf.
+/// The leaf the earliest stored cert2 at or after `requested_leaf` commits, if a chain of
+/// `chain_limit` leaves does not reach it and the header after `requested_leaf` commits to its parent
+/// leaf.
+///
+/// Clients accept only a leaf of the same epoch, so a cert2 of a later one is no use. The cert2 of the
+/// last block of an epoch is always stored, unless this node has yet to fetch it from a peer.
 async fn distant_committed_leaf<State>(
     state: &State,
-    requested: usize,
+    requested_leaf: &LeafQueryData<SeqTypes>,
     fetch_timeout: Duration,
     chain_limit: usize,
 ) -> Result<Option<CommittedLeaf>, Error>
@@ -191,6 +195,8 @@ where
     State: AvailabilityDataSource<SeqTypes> + VersionedDataSource + Sync,
     for<'a> State::ReadOnly<'a>: NodeStorage<SeqTypes>,
 {
+    let requested = requested_leaf.height() as usize;
+    let epoch = requested_leaf.qc().data.epoch;
     let cert2 = state
         .read()
         .await
@@ -200,7 +206,9 @@ where
         .map_err(internal)?;
     // The header after `requested` is under the block Merkle root of a leaf at least 2 above it.
     let nearest = requested as u64 + max(chain_limit as u64 + 1, 2);
-    let Some(cert2) = cert2.filter(|cert2| cert2.data.block_number >= nearest) else {
+    let Some(cert2) =
+        cert2.filter(|cert2| cert2.data.block_number >= nearest && Some(cert2.data.epoch) == epoch)
+    else {
         return Ok(None);
     };
     if !header_commits_to_parent_leaf(state, requested + 1, fetch_timeout).await? {
@@ -427,12 +435,12 @@ where
         // no use for a cert2 it stripped, so those are not asked for.
         let heights = async {
             let stripped = state.load_stripped_height().await?;
-            let start = stripped.map_or(start_height, |stripped| {
-                start_height.max(stripped.height + 1)
-            });
             let mut tx = state.read().await?;
             let known_height = NodeStorage::block_height(&mut tx).await? as u64;
-            anyhow::Ok(start..(start_height + limit + 1).min(known_height))
+            let heights = start_height..(start_height + limit + 1).min(known_height);
+            anyhow::Ok(heights.filter(move |height| {
+                !stripped.is_some_and(|stripped| stripped.is_cert2_stripped(*height))
+            }))
         }
         .await
         // A miss either way, and a failing store should not be asked once more per height.
@@ -1008,7 +1016,7 @@ fn chain_too_long(requested: usize, chain_limit: usize) -> Error {
 }
 
 #[cfg(test)]
-mod test {
+pub(super) mod test {
     use std::{fmt::Debug, future, marker::PhantomData, sync::Mutex};
 
     use axum::{Router, extract::Path, http::HeaderMap, routing::get};
@@ -2088,7 +2096,7 @@ mod test {
 
     /// Store `leaves`, which start at height 0, and the block Merkle state at each of their heights
     /// below `state_end`. Returns the block tree at each height.
-    async fn store_leaves_and_state<D: TestableSqlDataSource>(
+    pub(in crate::api) async fn store_leaves_and_state<D: TestableSqlDataSource>(
         ds: &D,
         leaves: &[LeafQueryData<SeqTypes>],
         state_end: u64,
@@ -2275,6 +2283,30 @@ mod test {
         let err = get_leaf_proof_with_inclusion(
             &ds,
             leaves[FIRST_BOUND_HEIGHT - 2].clone(),
+            None,
+            Duration::from_secs(1),
+            3,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// The client accepts no anchor from an epoch after the leaf's.
+    #[apply(sql_data_sources)]
+    async fn test_no_inclusion_under_cert2_of_later_epoch<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        let (_storage, ds, leaves) = inclusion_data_source::<D>(13, &[]).await;
+        let mut cert2 = cert2_for_leaf(&leaves[12]);
+        cert2.data.epoch += 1;
+        let mut tx = ds.write().await.unwrap();
+        tx.insert_cert2(12, cert2).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let err = get_leaf_proof_with_inclusion(
+            &ds,
+            leaves[FIRST_BOUND_HEIGHT].clone(),
             None,
             Duration::from_secs(1),
             3,
@@ -2737,6 +2769,7 @@ mod test {
             .await
             .unwrap();
         let stripped = StrippedHeight {
+            first_height: 1,
             height: 2,
             epoch_height: 100,
         };

@@ -300,7 +300,7 @@ mod test {
 
         system.register_validator().await?;
         let validator_address = system.deployer_address;
-        let new_commission = Commission::try_from("10.50")?;
+        let new_commission = "10.50".parse::<Commission>()?;
 
         // Wait 2 seconds to ensure we're past the interval
         system.anvil_increase_time(U256::from(2)).await?;
@@ -365,7 +365,7 @@ mod test {
                 schnorr_vk,
                 bls_sig.into(),
                 schnorr_sig_other_key.into(),
-                Commission::try_from("12.34")?.to_evm(),
+                "12.34".parse::<Commission>()?.to_evm(),
                 "https://example.com/metadata".to_string(),
             )
             .send()
@@ -546,7 +546,7 @@ mod test {
             .registerValidatorV4(
                 EdOnBN254PointSol::from(keys.state.ver_key()),
                 StateSignatureSol::from(schnorr_sig).into(),
-                Commission::try_from("12.34")?.to_evm(),
+                "12.34".parse::<Commission>()?.to_evm(),
                 "https://example.com/metadata".to_string(),
                 FixedBytes(keys.x25519.public_key().as_bytes()),
                 keys.p2p_addr.to_string(),

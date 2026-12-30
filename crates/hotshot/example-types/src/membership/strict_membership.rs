@@ -549,6 +549,56 @@ where
     }
 }
 
+/// The SLH-DSA key each validator registered, by its BLS key, and the reverse.
+#[derive(Clone, Debug)]
+struct RegisteredKeys<K> {
+    slh_dsa_by_bls: HashMap<K, K>,
+    /// The BLS keys that registered each SLH-DSA key.
+    bls_by_slh_dsa: HashMap<K, HashSet<K>>,
+}
+
+impl<K> Default for RegisteredKeys<K> {
+    fn default() -> Self {
+        Self {
+            slh_dsa_by_bls: HashMap::new(),
+            bls_by_slh_dsa: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash> RegisteredKeys<K> {
+    /// Register `slh_dsa_key` for `bls_key`, in place of the key it registered before.
+    fn register(&mut self, bls_key: K, slh_dsa_key: K) {
+        if let Some(old) = self
+            .slh_dsa_by_bls
+            .insert(bls_key.clone(), slh_dsa_key.clone())
+            && let Some(holders) = self.bls_by_slh_dsa.get_mut(&old)
+        {
+            holders.remove(&bls_key);
+            if holders.is_empty() {
+                self.bls_by_slh_dsa.remove(&old);
+            }
+        }
+        self.bls_by_slh_dsa
+            .entry(slh_dsa_key)
+            .or_default()
+            .insert(bls_key);
+    }
+
+    fn slh_dsa_key(&self, bls_key: &K) -> Option<&K> {
+        self.slh_dsa_by_bls.get(bls_key)
+    }
+
+    /// The one BLS key that registered `slh_dsa_key`; `None` when none or several did.
+    fn bls_key(&self, slh_dsa_key: &K) -> Option<&K> {
+        let mut holders = self.bls_by_slh_dsa.get(slh_dsa_key)?.iter();
+        match (holders.next(), holders.next()) {
+            (Some(bls_key), None) => Some(bls_key),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloy::primitives::U256;
@@ -672,55 +722,5 @@ mod tests {
         >(&quorum, &da);
         add_da_committees(&members);
         assert_genesis_stake_tables(&members, &quorum, &da);
-    }
-}
-
-/// The SLH-DSA key each validator registered, by its BLS key, and the reverse.
-#[derive(Clone, Debug)]
-struct RegisteredKeys<K> {
-    slh_dsa_by_bls: HashMap<K, K>,
-    /// The BLS keys that registered each SLH-DSA key.
-    bls_by_slh_dsa: HashMap<K, HashSet<K>>,
-}
-
-impl<K> Default for RegisteredKeys<K> {
-    fn default() -> Self {
-        Self {
-            slh_dsa_by_bls: HashMap::new(),
-            bls_by_slh_dsa: HashMap::new(),
-        }
-    }
-}
-
-impl<K: Clone + Eq + Hash> RegisteredKeys<K> {
-    /// Register `slh_dsa_key` for `bls_key`, in place of the key it registered before.
-    fn register(&mut self, bls_key: K, slh_dsa_key: K) {
-        if let Some(old) = self
-            .slh_dsa_by_bls
-            .insert(bls_key.clone(), slh_dsa_key.clone())
-            && let Some(holders) = self.bls_by_slh_dsa.get_mut(&old)
-        {
-            holders.remove(&bls_key);
-            if holders.is_empty() {
-                self.bls_by_slh_dsa.remove(&old);
-            }
-        }
-        self.bls_by_slh_dsa
-            .entry(slh_dsa_key)
-            .or_default()
-            .insert(bls_key);
-    }
-
-    fn slh_dsa_key(&self, bls_key: &K) -> Option<&K> {
-        self.slh_dsa_by_bls.get(bls_key)
-    }
-
-    /// The one BLS key that registered `slh_dsa_key`; `None` when none or several did.
-    fn bls_key(&self, slh_dsa_key: &K) -> Option<&K> {
-        let mut holders = self.bls_by_slh_dsa.get(slh_dsa_key)?.iter();
-        match (holders.next(), holders.next()) {
-            (Some(bls_key), None) => Some(bls_key),
-            _ => None,
-        }
     }
 }
