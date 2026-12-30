@@ -2350,7 +2350,7 @@ mod tests {
     #[rstest::rstest]
     #[case::postgres(PhantomData::<crate::persistence::sql::postgres::Persistence>, 1)]
     #[case::sqlite(PhantomData::<crate::persistence::sql::sqlite::Persistence>, 1)]
-    // The file backend deletes a leaf one decide later.
+    // The file backend also keeps the leaf it takes for the one already delivered.
     #[case::fs(PhantomData::<crate::persistence::fs::Persistence>, 2)]
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     pub async fn test_processed_decides_keep_only_the_anchor<P: TestablePersistence>(

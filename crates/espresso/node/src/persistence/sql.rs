@@ -1041,7 +1041,8 @@ impl SequencerPersistence for Persistence {
             self.skip_decide_events(view).await?;
         } else {
             // Generate events for the new leaves, then GC. On error `last_processed_view` is not
-            // advanced past the failure point, so no data is lost and the range is retried.
+            // advanced past the failure point, so the range is retried, and nothing is lost while
+            // it is inside the retention window.
             let generated = self.generate_decide_events(consumer).await;
 
             // Best-effort GC of data not included in any decide event; runs again at the next

@@ -521,6 +521,11 @@ impl Inner {
         //
         // The only exception is when the oldest leaf is the genesis leaf; then there was no
         // previous decide event.
+        //
+        // Garbage collection never deletes the leaf skipped here, so from the third decide on it is
+        // an old one, and the leaf of the previous decide event is delivered a second time. That
+        // costs a write, but the consumer is idempotent. Without the old leaf, the first leaf of a
+        // gap-fill decide at an older view would be the oldest, and be skipped without delivery.
         let processed = leaves
             .first_key_value()
             .map(|(oldest_view, _)| *oldest_view)

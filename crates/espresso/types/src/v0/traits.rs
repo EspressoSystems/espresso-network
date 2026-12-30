@@ -972,9 +972,11 @@ pub trait SequencerPersistence:
     ///
     /// Once the new decided leaves have been processed, old data up to `view` will be garbage
     /// collected The consumer's handling of this event is a prerequisite for the completion of
-    /// garbage collection: if the consumer fails to process the event, no data is deleted. This
-    /// ensures that, if called repeatedly, all decided leaves ever recorded in consensus storage
-    /// will eventually be passed to the consumer.
+    /// garbage collection: if the consumer fails to process the event, only data past the retention
+    /// window is deleted. This ensures that, if called repeatedly, all decided leaves recorded in
+    /// consensus storage will eventually be passed to the consumer, unless it keeps failing for
+    /// longer than that window. What falls out of the window by then is deleted undelivered: the
+    /// leaves, their cert2s and the state certs, which this node then has to get from its peers.
     ///
     /// Note that the converse is not true: if garbage collection fails, it is not guaranteed that
     /// the consumer hasn't processed the decide event. Thus, in rare cases, some events may be
@@ -1025,7 +1027,11 @@ pub trait SequencerPersistence:
 
     /// Generate decide events for `consumer` from persisted leaves, then GC processed data.
     /// Cursor-driven (e.g. `last_processed_view`): advances only on success, so it may lag
-    /// consensus without losing data.
+    /// consensus by up to the retention window without losing data. Data past the window is deleted
+    /// also when `consumer` fails, or storage would grow without a bound.
+    ///
+    /// `consumer` returning `Ok` means that it has stored the leaves and cert2s of the event: the
+    /// copies here are deleted, also the one kept to restart from once a later leaf replaces it.
     ///
     /// Returns the highest view confirmed processed (the cursor), or `None` if nothing was
     /// processed, so the caller can track real progress. Errors are propagated; the failed range
