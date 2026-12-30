@@ -215,7 +215,8 @@ impl Client for QueryServiceClient {
             Some(finalized) => format!("{path}/{finalized}"),
             None => path,
         };
-        self.fetch(&path).await
+        // Ask for inclusion proofs. A server that predates them ignores the parameter.
+        self.fetch(&format!("{path}?inclusion=true")).await
     }
 
     /// Get all leaves in the given range `[start, end)`.
