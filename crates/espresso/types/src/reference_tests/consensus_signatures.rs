@@ -188,10 +188,8 @@ fn test_reference_slh_dsa_certificate_digest() {
     reference_test_without_committable(
         "v8",
         "certificate_signatures_slh_dsa_digest",
-        &Some(digest.clone()),
+        &Some(digest),
     );
-
-    assert_eq!(digest.commitment_bytes(), full.commitment_bytes());
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
@@ -199,6 +197,12 @@ async fn test_reference_slh_dsa_certificate_commitments() {
     let justify_qc = reference_justify_qc(SchemeId::SlhDsa);
     assert_eq!(
         justify_qc.commit().to_string(),
+        REFERENCE_SLH_DSA_CERTIFICATE_COMMITMENT
+    );
+    let mut digest = justify_qc.clone();
+    digest.signatures = Some(digest_form(justify_qc.signatures.as_ref().unwrap()));
+    assert_eq!(
+        digest.commit().to_string(),
         REFERENCE_SLH_DSA_CERTIFICATE_COMMITMENT
     );
     assert_eq!(
