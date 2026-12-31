@@ -3879,6 +3879,7 @@ dependencies = [
  "light-client",
  "serde",
  "serde_json",
+ "tagged-base64",
  "versions",
  "vid",
 ]
