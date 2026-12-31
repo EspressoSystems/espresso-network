@@ -17,14 +17,16 @@ enum Scheme {
     X25519,
     #[display("slh-dsa")]
     SlhDsa,
+    #[display("ed448")]
+    Ed448,
 }
 
 impl Scheme {
     fn print(self, keys: &KeySet) -> anyhow::Result<()> {
         match self {
             Scheme::All => {
-                // Scripts read these three lines by position, so the SLH-DSA key, which a node
-                // may still lack, has its own scheme instead of a fourth line.
+                // Scripts read these three lines by position, so the SLH-DSA and Ed448 keys,
+                // which a node may still lack, have their own schemes instead of more lines.
                 for scheme in [Scheme::Bls, Scheme::Schnorr, Scheme::X25519] {
                     scheme.print(keys)?;
                 }
@@ -43,6 +45,13 @@ impl Scheme {
                 keys.slh_dsa
                     .as_ref()
                     .context("no SLH-DSA key is configured")?
+                    .public_key()
+            ),
+            Scheme::Ed448 => println!(
+                "{}",
+                keys.ed448
+                    .as_ref()
+                    .context("no Ed448 key is configured")?
                     .public_key()
             ),
         }

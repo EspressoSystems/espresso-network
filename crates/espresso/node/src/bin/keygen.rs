@@ -30,6 +30,8 @@ enum Scheme {
     X25519,
     #[display("slh-dsa")]
     SlhDsa,
+    #[display("ed448")]
+    Ed448,
 }
 
 impl Scheme {
@@ -40,6 +42,7 @@ impl Scheme {
                 Self::Schnorr.r#gen(keys, output)?;
                 Self::X25519.r#gen(keys, output)?;
                 Self::SlhDsa.r#gen(keys, output)?;
+                Self::Ed448.r#gen(keys, output)?;
             },
             Self::Bls => {
                 let priv_key = &keys.staking;
@@ -82,6 +85,20 @@ impl Scheme {
                 )?;
                 tracing::info!(%pub_key, "generated SLH-DSA key");
             },
+            Self::Ed448 => {
+                let key = keys
+                    .ed448
+                    .as_ref()
+                    .context("the key set holds no Ed448 key")?;
+                let pub_key = key.public_key();
+                writeln!(output, "ESPRESSO_NODE_PUBLIC_ED448_KEY={pub_key}")?;
+                writeln!(
+                    output,
+                    "ESPRESSO_NODE_PRIVATE_ED448_KEY={}",
+                    key.to_tagged_base64()
+                )?;
+                tracing::info!(%pub_key, "generated Ed448 key");
+            },
         }
         Ok(())
     }
@@ -102,9 +119,9 @@ struct Options {
     /// Signature scheme to generate.
     ///
     /// Sequencer nodes require both a BLS key (called the staking key) and a Schnorr key (called
-    /// the state key), and use an x25519 key and an SLH-DSA key. By default, this program
-    /// generates all of them, to make it easy to configure sequencer nodes, but this option can be
-    /// specified to generate keys for only one of the signature schemes.
+    /// the state key), and use an x25519 key, an SLH-DSA key and an Ed448 key. By default, this
+    /// program generates all of them, to make it easy to configure sequencer nodes, but this
+    /// option can be specified to generate keys for only one of the signature schemes.
     #[clap(long, default_value = "all")]
     scheme: Scheme,
 
