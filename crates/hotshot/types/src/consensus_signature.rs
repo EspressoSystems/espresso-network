@@ -16,6 +16,7 @@ use tagged_base64::{Tagged, TaggedBase64, Tb64Error};
 use crate::{
     signature_key::{BLSPrivKey, BLSSignature},
     slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaQc, SlhDsaSignature},
+    tagged_bytes::tagged,
     traits::signature_key::PrivateSignatureKey,
     utils::bincode_opts,
 };
@@ -340,10 +341,6 @@ fn placeholder(bytes: &[u8]) -> Result<ConsensusSignature, String> {
             bytes.len()
         ))
     }
-}
-
-fn tagged(tag: &str, bytes: &[u8]) -> TaggedBase64 {
-    TaggedBase64::new(tag, bytes).expect("the tags of this module are valid base64 tags")
 }
 
 pub(crate) fn malformed(tag: String, error: impl Display) -> ConsensusDecodeError {

@@ -11,8 +11,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use sha2::{Digest, Sha256};
 use tagged_base64::TaggedBase64;
 
-use super::{Error, ParameterSet, PublicKey, Signature, tagged, untagged};
-use crate::{stake_table::StakeTableEntry, utils::bincode_opts};
+use super::{Error, ParameterSet, PublicKey, Signature};
+use crate::{
+    stake_table::StakeTableEntry,
+    tagged_bytes::{tagged, untagged},
+    utils::bincode_opts,
+};
 
 /// Signatures of one message by members of a stake table.
 ///
@@ -255,7 +259,8 @@ impl<P: ParameterSet> TryFrom<(TaggedBase64, BitVec)> for Certificate<P> {
     type Error = CertificateError;
 
     fn try_from((signatures, signers): (TaggedBase64, BitVec)) -> Result<Self, Self::Error> {
-        let bytes = untagged(Self::TAG, &signatures).map_err(CertificateError::Tag)?;
+        let bytes = untagged(Self::TAG, &signatures)
+            .map_err(|mismatch| CertificateError::Tag(mismatch.into()))?;
         Self::from_joined_signatures(signers, bytes)
     }
 }

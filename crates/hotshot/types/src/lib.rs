@@ -55,6 +55,7 @@ pub mod simple_certificate;
 pub mod simple_vote;
 pub mod slh_dsa;
 pub mod stake_table;
+mod tagged_bytes;
 pub mod traits;
 
 pub mod storage_metrics;

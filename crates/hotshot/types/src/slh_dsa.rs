@@ -15,7 +15,6 @@ use std::{
 };
 
 use ark_ff::{PrimeField, Zero};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use sha2::{Digest, Sha256};
 use tagged_base64::TaggedBase64;
 use zeroize::{Zeroize, Zeroizing};
@@ -27,7 +26,10 @@ pub use self::{
         Shake128s, Shake192f, Shake192s, Shake256f, Shake256s,
     },
 };
-use crate::light_client::{CircuitField, ToFieldsLightClientCompat};
+use crate::{
+    light_client::{CircuitField, ToFieldsLightClientCompat},
+    tagged_bytes::{TagMismatch, tagged, untagged},
+};
 
 mod certificate;
 #[cfg(feature = "openssl")]
@@ -129,6 +131,12 @@ pub enum Error {
     #[cfg(feature = "openssl")]
     #[error("OpenSSL failed: {0}")]
     OpenSsl(#[from] openssl::error::ErrorStack),
+}
+
+impl From<TagMismatch> for Error {
+    fn from(TagMismatch { expected, actual }: TagMismatch) -> Self {
+        Self::Tag { expected, actual }
+    }
 }
 
 impl<P: ParameterSet> PublicKey<P> {
@@ -322,48 +330,8 @@ impl<P: ParameterSet> TryFrom<&TaggedBase64> for SecretKey<P> {
     }
 }
 
-/// Gives a public type its [`TaggedBase64`] form, and serde through it: a string in
-/// human-readable formats, and the tag with the bytes in binary ones. BLS keys and signatures
-/// are serialized the same way, so a reader can tell the two schemes apart by the tag.
-macro_rules! tagged_base64 {
-    ($ty:ident) => {
-        impl<P: ParameterSet> From<&$ty<P>> for TaggedBase64 {
-            fn from(value: &$ty<P>) -> Self {
-                tagged($ty::<P>::TAG, value.as_bytes())
-            }
-        }
-
-        impl<P: ParameterSet> From<$ty<P>> for TaggedBase64 {
-            fn from(value: $ty<P>) -> Self {
-                (&value).into()
-            }
-        }
-
-        impl<P: ParameterSet> TryFrom<&TaggedBase64> for $ty<P> {
-            type Error = Error;
-
-            fn try_from(value: &TaggedBase64) -> Result<Self, Self::Error> {
-                untagged(Self::TAG, value)?.try_into()
-            }
-        }
-
-        impl<P: ParameterSet> Serialize for $ty<P> {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                TaggedBase64::from(self).serialize(serializer)
-            }
-        }
-
-        impl<'de, P: ParameterSet> Deserialize<'de> for $ty<P> {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let value = TaggedBase64::deserialize(deserializer)?;
-                Self::try_from(&value).map_err(D::Error::custom)
-            }
-        }
-    };
-}
-
-tagged_base64!(PublicKey);
-tagged_base64!(Signature);
+crate::tagged_bytes::tagged_base64!(PublicKey<P: ParameterSet>, Error);
+crate::tagged_bytes::tagged_base64!(Signature<P: ParameterSet>, Error);
 
 impl<P: ParameterSet> Display for PublicKey<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -400,20 +368,6 @@ impl<P: ParameterSet> Drop for SecretKey<P> {
     fn drop(&mut self) {
         self.secret.zeroize();
     }
-}
-
-fn tagged(tag: &'static str, bytes: &[u8]) -> TaggedBase64 {
-    TaggedBase64::new(tag, bytes).expect("the tags of this module are valid base64 tags")
-}
-
-fn untagged<'a>(tag: &'static str, value: &'a TaggedBase64) -> Result<&'a [u8], Error> {
-    if value.tag() != tag {
-        return Err(Error::Tag {
-            expected: tag,
-            actual: value.tag(),
-        });
-    }
-    Ok(value.as_ref())
 }
 
 #[cfg(test)]
