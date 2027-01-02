@@ -290,6 +290,7 @@ fn validator(seed: u8) -> RegisteredValidator<BLSPubKey> {
             9000,
         )),
         slh_dsa_key: None,
+        ed448_key: None,
     }
 }
 

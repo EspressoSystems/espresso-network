@@ -1,0 +1,6 @@
+---
+source: crates/espresso/types/src/reference_tests.rs
+expression: bytes
+extension: bin
+snapshot_kind: binary
+---
